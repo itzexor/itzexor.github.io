@@ -1,6 +1,9 @@
 // ======================================================================
 //  LOGIC: Klipper Log Parsing
 // ======================================================================
+//
+// Output is columnar: one shared, time-sorted `time` axis (unix ms) and one
+// Float64Array per metric aligned to it, with NaN where a sample has no value.
 
 const LOGIC_CONSTANTS = {
     // Stats keys that are never device scoped. They can appear after a device
@@ -39,65 +42,143 @@ function newDeviceSets() {
 }
 
 /**
- * Parse one "Stats <uptime>: ..." line into a flat sample keyed by metric name.
+ * Column store shared by all sessions. Capacity is the number of Stats lines
+ * in the log, so columns never need to grow.
  */
-function parseStatsLine(line, lineIndex, session, globalKeys) {
+function createStore(capacity) {
+    return {
+        n: 0,
+        capacity,
+        time: new Float64Array(capacity),
+        line: new Int32Array(capacity),
+        session: new Int32Array(capacity),
+        metrics: new Map(),
+        // prefix -> key -> { name, col }; avoids building "prefix:key" per token
+        keyCache: new Map(),
+        globalKeys: new Set(LOGIC_CONSTANTS.GLOBAL_KEYS)
+    };
+}
+
+function getColumn(store, name) {
+    let col = store.metrics.get(name);
+    if (!col) {
+        col = new Float64Array(store.capacity).fill(NaN);
+        store.metrics.set(name, col);
+    }
+    return col;
+}
+
+function resolveKey(store, prefix, key) {
+    let byKey = store.keyCache.get(prefix);
+    if (!byKey) {
+        byKey = new Map();
+        store.keyCache.set(prefix, byKey);
+    }
+    let entry = byKey.get(key);
+    if (!entry) {
+        const device = prefix && !store.globalKeys.has(key) ? prefix : '';
+        const name = device ? `${device}:${key}` : key;
+        entry = { name, device, key, col: getColumn(store, name) };
+        byKey.set(key, entry);
+    }
+    return entry;
+}
+
+function registerDevice(devices, entry) {
+    const { device, key } = entry;
+    if (!device) return;
+    if (key === 'temp') devices.temp_sensors.add(device);
+    // Heaters report target/pwm, plain sensors only temp
+    else if (key === 'target' || key === 'pwm') devices.heaters.add(device);
+    else if (key === 'mcu_awake') devices.mcu.add(device);
+    if (device.startsWith('canstat')) devices.can.add(device);
+}
+
+/**
+ * Parse one "Stats <uptime>: ..." line straight into the column store.
+ */
+function parseStatsLine(store, line, lineIndex, session, sessionIndex) {
+    // graphstats.py only uses samples from the host statistics module
+    if (line.indexOf(' sysload=') < 0) return;
     const colon = line.indexOf(':', 6);
     const uptime = parseFloat(line.slice(6, colon));
-    if (colon < 0 || isNaN(uptime)) return null;
+    if (colon < 0 || isNaN(uptime)) return;
 
-    const sample = { '#sampletime': new Date((session.baseTimestamp + uptime) * 1000), '#line': lineIndex, session_id: session.id };
-    const devices = session.devices;
+    const i = store.n++;
+    store.time[i] = (session.baseTimestamp + uptime) * 1000;
+    store.line[i] = lineIndex;
+    store.session[i] = sessionIndex;
+
+    const seen = session.seenKeys;
     let prefix = '';
-    for (const p of line.slice(colon + 1).split(' ')) {
+    const parts = line.slice(colon + 1).split(' ');
+    for (let k = 0; k < parts.length; k++) {
+        const p = parts[k];
         if (!p) continue;
         const eq = p.indexOf('=');
         if (eq < 0) {
             prefix = p.endsWith(':') ? p.slice(0, -1) : p;
             continue;
         }
-        const key = p.slice(0, eq);
         const valueStr = p.slice(eq + 1);
-        const value = key === 'bus_state' ? (LOGIC_CONSTANTS.BUS_STATES[valueStr] ?? NaN) : parseFloat(valueStr);
-        if (!prefix || globalKeys.has(key)) {
-            sample[key] = value;
-            continue;
+        if (!valueStr) continue;
+        const entry = resolveKey(store, prefix, p.slice(0, eq));
+        let value = +valueStr;
+        if (value !== value) {
+            if (entry.key === 'bus_state') value = LOGIC_CONSTANTS.BUS_STATES[valueStr] ?? NaN;
+            else if (valueStr.includes('/')) continue;
         }
-        if (key === 'temp' || key === 'target' || key === 'pwm') {
-            if (valueStr.includes('/')) continue;
-            // Heaters report target/pwm, plain sensors only temp
-            if (key === 'temp') devices.temp_sensors.add(prefix);
-            else devices.heaters.add(prefix);
+        if (!seen.has(entry)) {
+            seen.add(entry);
+            registerDevice(session.devices, entry);
         }
-        if (key === 'mcu_awake') devices.mcu.add(prefix);
-        if (prefix.startsWith('canstat')) devices.can.add(prefix);
-        sample[`${prefix}:${key}`] = value;
+        entry.col[i] = value;
     }
-    return sample.sysload !== undefined ? sample : null;
 }
 
-function parseSessionStats(lines, session, globalKeys) {
-    let lastTime = null;
+function parseSessionStats(store, lines, session, sessionIndex) {
+    const firstSample = store.n;
     for (let j = session.startLine; j < session.endLine; j++) {
         const line = lines[j];
-        if (!line.startsWith('Stats ')) continue;
-        const sample = parseStatsLine(line, j, session, globalKeys);
-        if (!sample) continue;
-        session.rawMetrics.push(sample);
-        lastTime = sample['#sampletime'];
+        if (line.startsWith('Stats ')) parseStatsLine(store, line, j, session, sessionIndex);
     }
     for (const heater of session.devices.heaters) session.devices.temp_sensors.delete(heater);
-    return lastTime;
+    session.dataPointCount = store.n - firstSample;
+    return session.dataPointCount ? store.time[store.n - 1] : null;
+}
+
+/**
+ * Sessions are parsed in log order, which is normally chronological. If not,
+ * reorder every column by time.
+ */
+function sortStore(store, n) {
+    const { time } = store;
+    let sorted = true;
+    for (let i = 1; i < n; i++) {
+        if (time[i] < time[i - 1]) { sorted = false; break; }
+    }
+    if (sorted) return;
+    const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => time[a] - time[b]);
+    const permute = (arr) => {
+        const copy = arr.slice(0, n);
+        for (let i = 0; i < n; i++) arr[i] = copy[order[i]];
+    };
+    permute(store.time);
+    permute(store.line);
+    permute(store.session);
+    for (const col of store.metrics.values()) permute(col);
 }
 
 /**
  * Host buffer percentage depends on the toolhead's BUFFER_TIME_HIGH, which
  * differs between Kalico and current Klipper.
  */
-function detectMaxBuffer(samples, app) {
+function detectMaxBuffer(bufferTime, n, app) {
     if (app && /kalico/i.test(app)) return { value: LOGIC_CONSTANTS.MAXBUFFER_KALICO, source: 'Kalico' };
     const buffered = [];
-    for (const d of samples) if (d.buffer_time > 0) buffered.push(d.buffer_time);
+    if (bufferTime) {
+        for (let i = 0; i < n; i++) if (bufferTime[i] > 0) buffered.push(bufferTime[i]);
+    }
     if (buffered.length < 30) return { value: LOGIC_CONSTANTS.MAXBUFFER_KLIPPER, source: 'default' };
     buffered.sort((a, b) => a - b);
     const median = buffered[buffered.length >> 1];
@@ -106,78 +187,139 @@ function detectMaxBuffer(samples, app) {
 }
 
 /**
- * Insert a NaN point wherever consecutive samples are further apart than
- * maxGapMs so Plotly doesn't draw lines across idle periods.
+ * Port of graphstats.py find_print_restarts(): flags samples where the buffer
+ * ran off at the end of a print (rather than a stall) so they don't count as
+ * host buffer usage.
  */
-function insertGaps(metric, maxGapMs) {
-    const { x, y, lines } = metric;
-    const nx = [], ny = [], nl = [];
-    for (let i = 0; i < x.length; i++) {
-        if (i > 0 && x[i] - x[i - 1] > maxGapMs) {
-            nx.push(new Date((x[i - 1].getTime() + x[i].getTime()) / 2));
-            ny.push(NaN);
-            nl.push(lines[i - 1]);
-        }
-        nx.push(x[i]);
-        ny.push(y[i]);
-        nl.push(lines[i]);
-    }
-    if (nx.length !== x.length) {
-        metric.x = nx;
-        metric.y = ny;
-        metric.lines = nl;
-    }
-}
+function findPrintResets(time, bufferTime, printStall, n) {
+    const groupOf = new Int32Array(n).fill(-1);
+    const groupStalled = [];
+    let group = -1;
+    let last_buffer_time = 0, last_sampletime = 0, last_print_stall = 0;
 
-function findPrintResets(data) {
-    let runoff_samples = {};
-    let last_runoff_start = 0, last_buffer_time = 0, last_sampletime = 0;
-    let last_print_stall = 0;
+    for (let i = n - 1; i >= 0; i--) {
+        const sampletime = time[i] / 1000;
+        const buffer_time = (bufferTime && bufferTime[i]) || 0;
 
-    for (let i = data.length - 1; i >= 0; i--) {
-        const d = data[i];
-        const sampletime = d['#sampletime'].getTime() / 1000;
-        const buffer_time = d.buffer_time || 0;
-
-        if (last_runoff_start && (last_sampletime - sampletime < 5) && buffer_time > last_buffer_time) {
-            runoff_samples[last_runoff_start][1].push(sampletime);
+        if (group >= 0 && (last_sampletime - sampletime < 5) && buffer_time > last_buffer_time) {
+            groupOf[i] = group;
         } else if (buffer_time < 1.0) {
-            last_runoff_start = sampletime;
-            runoff_samples[last_runoff_start] = [false, [sampletime]];
+            group = groupStalled.length;
+            groupStalled.push(false);
+            groupOf[i] = group;
         } else {
-            last_runoff_start = 0;
+            group = -1;
         }
         last_buffer_time = buffer_time;
         last_sampletime = sampletime;
 
-        const print_stall = d.print_stall || 0;
-        if (print_stall < last_print_stall) {
-            if (last_runoff_start && runoff_samples[last_runoff_start]) {
-                runoff_samples[last_runoff_start][0] = true;
-            }
-        }
+        const print_stall = (printStall && printStall[i]) || 0;
+        if (print_stall < last_print_stall && group >= 0) groupStalled[group] = true;
         last_print_stall = print_stall;
     }
 
-    const sample_resets = new Set();
-    for (const value of Object.values(runoff_samples)) {
-        const stall = value[0];
-        const samples = value[1];
-        if (!stall) {
-            for (const sampletime of samples) {
-                sample_resets.add(sampletime * 1000);
+    const resets = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+        if (groupOf[i] >= 0 && !groupStalled[groupOf[i]]) resets[i] = 1;
+    }
+    return resets;
+}
+
+/**
+ * graphstats.py derived series: host process time, host buffer, MCU
+ * bandwidth/load and clock frequency deviation.
+ */
+function computeDerivedMetrics(store, n, result) {
+    const { time, metrics } = store;
+    const newColumn = (name) => {
+        const col = new Float64Array(n).fill(NaN);
+        metrics.set(name, col);
+        return col;
+    };
+
+    const cputime = metrics.get('cputime');
+    if (cputime) {
+        const out = newColumn('host:process_time');
+        let lastTime = NaN, lastCpu = 0;
+        for (let i = 0; i < n; i++) {
+            const cpu = cputime[i];
+            if (cpu !== cpu) continue;
+            const timedelta = (time[i] - lastTime) / 1000;
+            if (timedelta > 0) out[i] = Math.max(0, Math.min(1.5, (cpu - lastCpu) / timedelta)) * 100;
+            lastTime = time[i];
+            lastCpu = cpu;
+        }
+    }
+
+    const bufferTime = metrics.get('buffer_time');
+    const maxBuffer = result.meta.maxBuffer;
+    const resets = findPrintResets(time, bufferTime, metrics.get('print_stall'), n);
+    const hostBuffer = newColumn('host:buffer');
+    for (let i = 0; i < n; i++) {
+        const bt = bufferTime ? bufferTime[i] : NaN;
+        hostBuffer[i] = (bt !== bt || bt >= maxBuffer || resets[i]) ? 0 : 100 * (maxBuffer - bt) / maxBuffer;
+    }
+
+    // graphstats.py ignores MCU load for the first 15s after startup
+    const sessionFirstTime = result.sessions.map(s => s.dataPointCount ? time[s.sampleStart] : Infinity);
+    for (const mcu of result.devices.mcu) {
+        const bytesWrite = metrics.get(`${mcu}:bytes_write`);
+        const bytesRetransmit = metrics.get(`${mcu}:bytes_retransmit`);
+        const taskAvg = metrics.get(`${mcu}:mcu_task_avg`);
+        const taskStddev = metrics.get(`${mcu}:mcu_task_stddev`);
+        if (bytesWrite) {
+            const out = newColumn(`${mcu}:bandwidth`);
+            let lastTime = NaN, lastBw = 0;
+            for (let i = 0; i < n; i++) {
+                const written = bytesWrite[i];
+                if (written !== written) continue;
+                const bw = written + ((bytesRetransmit && bytesRetransmit[i]) || 0);
+                const timedelta = (time[i] - lastTime) / 1000;
+                if (timedelta > 0 && bw >= lastBw) out[i] = 100 * (bw - lastBw) / (LOGIC_CONSTANTS.MAXBANDWIDTH * timedelta);
+                lastTime = time[i];
+                lastBw = bw;
+            }
+        }
+        if (taskAvg) {
+            const out = newColumn(`${mcu}:load`);
+            for (let i = 0; i < n; i++) {
+                const avg = taskAvg[i];
+                if (avg !== avg) continue;
+                const load = avg + 3 * ((taskStddev && taskStddev[i]) || 0);
+                out[i] = time[i] - sessionFirstTime[store.session[i]] < 15000 ? 0 : 100 * load / LOGIC_CONSTANTS.TASK_MAX;
             }
         }
     }
-    return sample_resets;
+
+    const freqKeys = [...metrics.keys()].filter(k => (k.endsWith(':freq') || k.endsWith(':adj')) && !k.startsWith('host:'));
+    for (const key of freqKeys) {
+        // Like graphstats.py, ignore the 0/1 placeholders reported before clock sync
+        const source = metrics.get(key);
+        const valid = v => v === v && v !== 0 && v !== 1;
+        let sum = 0, count = 0;
+        for (let i = 0; i < n; i++) {
+            if (valid(source[i])) { sum += source[i]; count++; }
+        }
+        const mhz = count ? Math.round(sum / count / 1000000) : 0;
+        if (mhz === 0) continue;
+        const hz = mhz * 1000000;
+        const devKey = `${key}_deviation`;
+        const out = newColumn(devKey);
+        for (let i = 0; i < n; i++) {
+            if (valid(source[i])) out[i] = (source[i] - hz) / mhz;
+        }
+        result.labels[devKey] = `${key} (${mhz}Mhz)`;
+    }
 }
 
 function parseKlipperLog(logContent) {
     const lines = logContent.split('\n');
-    const globalKeys = new Set(LOGIC_CONSTANTS.GLOBAL_KEYS);
     const result = {
-        sessions: [],
+        time: null,
+        line: null,
         metrics: {},
+        labels: {},
+        sessions: [],
         events: [],
         devices: newDeviceSets(),
         meta: { app: null, version: null, tzOffset: null, timeApproximate: false, maxBuffer: null, maxBufferSource: null, hasStats: false },
@@ -188,9 +330,11 @@ function parseKlipperLog(logContent) {
     const markers = [];
     const shutdownEvents = [];
     let awaitingStats = [];
+    let statsCount = 0;
     for (let index = 0, len = lines.length; index < len; index++) {
         const line = lines[index];
         if (line.startsWith('Stats ')) {
+            statsCount++;
             if (awaitingStats.length) {
                 for (const marker of awaitingStats) marker.firstStatsLine = index;
                 awaitingStats = [];
@@ -258,7 +402,7 @@ function parseKlipperLog(logContent) {
             sessionStarts.push({
                 lineIndex: marker.lineIndex,
                 baseTimestamp: marker.unix - marker.uptime,
-                eventTime: new Date(marker.unix * 1000),
+                eventTime: marker.unix * 1000,
                 eventText: `Printer Start<br>${marker.asctime}`
             });
             continue;
@@ -275,12 +419,15 @@ function parseKlipperLog(logContent) {
         sessionStarts.push({
             lineIndex: marker.lineIndex,
             baseTimestamp: rolloverTs - nextUptime,
-            eventTime: new Date(rolloverTs * 1000),
+            eventTime: rolloverTs * 1000,
             eventText: `Log Rollover<br>${marker.asctime}`
         });
     }
 
     if (sessionStarts.length === 0) throw new Error("No valid session start ('Start printer' or 'Log rollover') found in the log file.");
+
+    const store = createStore(statsCount);
+    const newSession = (props) => ({ ...props, devices: newDeviceSets(), seenKeys: new Set() });
 
     for (let i = 0, len = sessionStarts.length; i < len; i++) {
         const startEvent = sessionStarts[i];
@@ -288,45 +435,60 @@ function parseKlipperLog(logContent) {
         const firstShutdown = shutdownEvents.find(se => se.lineIndex > startEvent.lineIndex && (!nextStartEvent || se.lineIndex < nextStartEvent.lineIndex));
         const sessionEndLine = Math.min(nextStartEvent ? nextStartEvent.lineIndex : lines.length, firstShutdown ? firstShutdown.lineIndex : lines.length);
 
-        const session = {
+        const session = newSession({
             id: i,
             type: 'explicit',
             startLine: startEvent.lineIndex,
             endLine: sessionEndLine,
             baseTimestamp: startEvent.baseTimestamp,
             startTime: startEvent.eventTime,
-            rawMetrics: [],
-            events: [{ time: startEvent.eventTime, text: startEvent.eventText }],
-            devices: newDeviceSets()
-        };
+            events: [{ time: startEvent.eventTime, text: startEvent.eventText }]
+        });
 
-        const lastAbsoluteTime = parseSessionStats(lines, session, globalKeys);
+        const lastTime = parseSessionStats(store, lines, session, result.sessions.length);
 
         if (firstShutdown) {
             session.shutdownReason = firstShutdown.reason;
-            session.endTime = lastAbsoluteTime || session.startTime;
+            session.endTime = lastTime ?? session.startTime;
             session.events.push({ time: session.endTime, text: `Shutdown:<br>${firstShutdown.reason}` });
         } else {
-            session.endTime = lastAbsoluteTime || (nextStartEvent ? nextStartEvent.eventTime : null);
+            session.endTime = lastTime ?? (nextStartEvent ? nextStartEvent.eventTime : null);
         }
 
         result.sessions.push(session);
 
         // Stats keep coming from the same process after a shutdown
         if (firstShutdown) {
-            const implicitSession = {
+            const implicitSession = newSession({
                 id: i + 0.5, type: 'implicit',
                 startLine: firstShutdown.lineIndex, endLine: nextStartEvent ? nextStartEvent.lineIndex : lines.length,
-                baseTimestamp: session.baseTimestamp, startTime: session.endTime, endTime: null, rawMetrics: [],
-                events: [{ time: session.endTime, text: `Implicit Session Start<br>(Post-Shutdown)` }],
-                devices: newDeviceSets()
-            };
-            const lastImplicitTime = parseSessionStats(lines, implicitSession, globalKeys);
-            if (implicitSession.rawMetrics.length > 0) {
+                baseTimestamp: session.baseTimestamp, startTime: session.endTime, endTime: null,
+                events: [{ time: session.endTime, text: `Implicit Session Start<br>(Post-Shutdown)` }]
+            });
+            const firstSample = store.n;
+            const lastImplicitTime = parseSessionStats(store, lines, implicitSession, result.sessions.length);
+            if (implicitSession.dataPointCount > 0) {
                 implicitSession.endTime = lastImplicitTime;
                 result.sessions.push(implicitSession);
+            } else {
+                store.n = firstSample;
             }
         }
+    }
+
+    const n = store.n;
+    sortStore(store, n);
+    meta.hasStats = n > 0;
+
+    // Sample index range of each session in the sorted columns
+    for (const session of result.sessions) {
+        session.sampleStart = n;
+        session.sampleEnd = 0;
+    }
+    for (let i = 0; i < n; i++) {
+        const session = result.sessions[store.session[i]];
+        if (i < session.sampleStart) session.sampleStart = i;
+        session.sampleEnd = i + 1;
     }
 
     for (const session of result.sessions) {
@@ -338,112 +500,21 @@ function parseKlipperLog(logContent) {
     }
     for (const heater of result.devices.heaters) result.devices.temp_sensors.delete(heater);
 
-    const allRawMetrics = result.sessions.flatMap(s => s.rawMetrics);
-    allRawMetrics.sort((a, b) => a['#sampletime'] - b['#sampletime']);
-    meta.hasStats = allRawMetrics.length > 0;
-
-    const maxBuffer = detectMaxBuffer(allRawMetrics, meta.app);
+    const maxBuffer = detectMaxBuffer(store.metrics.get('buffer_time'), n, meta.app);
     meta.maxBuffer = maxBuffer.value;
     meta.maxBufferSource = maxBuffer.source;
 
-    const sampleResets = findPrintResets(allRawMetrics);
-    let lastValues = {};
+    computeDerivedMetrics(store, n, result);
 
-    for (const d of allRawMetrics) {
-        const time = d['#sampletime'];
-        const lineNum = d['#line'];
-        for (const key in d) {
-            if (key === '#sampletime' || key === '#line' || key === 'session_id') continue;
-            if (!result.metrics[key]) result.metrics[key] = { x: [], y: [], lines: [] };
-            result.metrics[key].x.push(time);
-            result.metrics[key].y.push(d[key]);
-            result.metrics[key].lines.push(lineNum);
-        }
-        const cputime = d.cputime;
-        const lastCpu = lastValues['host_cpu'] || {time: 0, val: 0};
-        const timedelta = (time.getTime() - lastCpu.time) / 1000;
-        if (cputime !== undefined && timedelta > 0) {
-            const cpudelta = Math.max(0, Math.min(1.5, (cputime - lastCpu.val) / timedelta));
-            const key = 'host:process_time';
-            if (!result.metrics[key]) result.metrics[key] = { x: [], y: [], lines: [] };
-            result.metrics[key].x.push(time);
-            result.metrics[key].y.push(cpudelta * 100);
-            result.metrics[key].lines.push(lineNum);
-        }
-        if (cputime !== undefined) lastValues['host_cpu'] = {time: time.getTime(), val: cputime};
-
-        const bufferTime = d.buffer_time;
-        let hostBufferValue = 0;
-        if (bufferTime !== undefined) {
-            hostBufferValue = (bufferTime >= meta.maxBuffer || sampleResets.has(time.getTime()))
-                ? 0
-                : 100 * (meta.maxBuffer - bufferTime) / meta.maxBuffer;
-        }
-        const hbKey = 'host:buffer';
-        if (!result.metrics[hbKey]) result.metrics[hbKey] = { x: [], y: [], lines: [] };
-        result.metrics[hbKey].x.push(time);
-        result.metrics[hbKey].y.push(hostBufferValue);
-        result.metrics[hbKey].lines.push(lineNum);
-
-        for (const mcu of result.devices.mcu) {
-            const prefix = `${mcu}:`;
-            const lastMcu = lastValues[mcu] || {time: 0, bw: 0};
-            const mcuTimedelta = (time.getTime() - lastMcu.time) / 1000;
-            if (mcuTimedelta > 0) {
-                const bw = (d[prefix + 'bytes_write'] || 0) + (d[prefix + 'bytes_retransmit'] || 0);
-                if (bw >= lastMcu.bw) {
-                    const bwKey = prefix + 'bandwidth';
-                    const bwDelta = 100 * (bw - lastMcu.bw) / (LOGIC_CONSTANTS.MAXBANDWIDTH * mcuTimedelta);
-                    if (!result.metrics[bwKey]) result.metrics[bwKey] = { x: [], y: [], lines: [] };
-                    result.metrics[bwKey].x.push(time);
-                    result.metrics[bwKey].y.push(bwDelta);
-                    result.metrics[bwKey].lines.push(lineNum);
-                }
-                lastValues[mcu] = { ...lastMcu, bw: bw };
-
-                const load = (d[prefix + 'mcu_task_avg'] || 0) + 3 * (d[prefix + 'mcu_task_stddev'] || 0);
-                const loadKey = prefix + 'load';
-                const loadPerc = 100 * load / LOGIC_CONSTANTS.TASK_MAX;
-                if (!result.metrics[loadKey]) result.metrics[loadKey] = { x: [], y: [], lines: [] };
-                result.metrics[loadKey].x.push(time);
-                result.metrics[loadKey].y.push(loadPerc);
-                result.metrics[loadKey].lines.push(lineNum);
-            }
-            if (mcuTimedelta > 0) lastValues[mcu] = { ...lastValues[mcu], time: time.getTime() };
-        }
-    }
-
-    const freqKeys = Object.keys(result.metrics).filter(k => (k.endsWith(':freq') || k.endsWith(':adj')) && !k.startsWith('host:'));
-    for (const key of freqKeys) {
-        // Like graphstats.py, ignore the 0/1 placeholders reported before clock sync
-        const source = result.metrics[key];
-        const x = [], values = [], lines = [];
-        for (let i = 0; i < source.y.length; i++) {
-            const v = source.y[i];
-            if (v === 0 || v === 1 || isNaN(v)) continue;
-            x.push(source.x[i]);
-            values.push(v);
-            lines.push(source.lines[i]);
-        }
-        if (values.length === 0) continue;
-        const avg = values.reduce((a, b) => a + b, 0) / values.length;
-        const mhz = Math.round(avg / 1000000);
-        if (mhz === 0) continue;
-        const hz = mhz * 1000000;
-        result.metrics[`${key}_deviation`] = {
-            x,
-            y: values.map(v => (v - hz) / mhz),
-            lines,
-            label: `${key} (${mhz}Mhz)`
-        };
-    }
-
-    for (const key in result.metrics) insertGaps(result.metrics[key], LOGIC_CONSTANTS.MAX_SAMPLE_GAP * 1000);
+    // Trim to the samples actually used (lines without sysload are skipped)
+    const trim = (arr) => arr.length === n ? arr : arr.slice(0, n);
+    result.time = trim(store.time);
+    result.line = trim(store.line);
+    for (const [name, col] of store.metrics) result.metrics[name] = trim(col);
 
     for (const session of result.sessions) {
-        session.dataPointCount = session.rawMetrics.length;
-        // Samples now live in result.metrics; don't ship them to the UI twice
-        delete session.rawMetrics;
+        delete session.seenKeys;
+        if (session.dataPointCount === 0) session.sampleStart = session.sampleEnd = 0;
 
         let name;
         if (session.type === 'implicit') {
@@ -472,5 +543,15 @@ function parseKlipperLog(logContent) {
     return result;
 }
 
+/**
+ * ArrayBuffers of a parse result, for a zero-copy postMessage transfer.
+ */
+function getTransferables(result) {
+    return [result.time.buffer, result.line.buffer, ...Object.values(result.metrics).map(col => col.buffer)];
+}
+
 // Functions the web worker needs; App.js injects their source into the worker
-const PARSER_FUNCTIONS = [parseAsctime, newDeviceSets, parseStatsLine, parseSessionStats, detectMaxBuffer, insertGaps, findPrintResets, parseKlipperLog];
+const PARSER_FUNCTIONS = [
+    parseAsctime, newDeviceSets, createStore, getColumn, resolveKey, registerDevice, parseStatsLine,
+    parseSessionStats, sortStore, detectMaxBuffer, findPrintResets, computeDerivedMetrics, parseKlipperLog, getTransferables
+];
