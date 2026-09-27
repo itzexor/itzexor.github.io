@@ -353,6 +353,7 @@ const PRINT_OUTCOMES = {
     finished: { icon: '✓', label: 'finished' },
     cancelled: { icon: '✗', label: 'cancelled' },
     shutdown: { icon: '⚠', label: 'ended by shutdown' },
+    estop: { icon: '⛔', label: 'stopped by emergency stop' },
     interrupted: { icon: '⚠', label: 'interrupted by restart' },
     'in progress': { icon: '…', label: 'still running at end of log' }
 };
@@ -407,6 +408,7 @@ function createEventMarkers(view, theme, { showIdle, showPrints }) {
     const colors = {
         start: '#4caf50',
         shutdown: dark ? '#ef5350' : '#c62828',
+        estop: dark ? '#ff5252' : '#d50000',
         implicit: '#ff9800',
         mcu: dark ? '#ce93d8' : '#8e24aa'
     };
@@ -420,7 +422,7 @@ function createEventMarkers(view, theme, { showIdle, showPrints }) {
             continue;
         }
         // The implicit session starts where the shutdown line already is
-        if (event.type === 'implicit' && previous && previous.type === 'shutdown' && previous.time === event.time) continue;
+        if (event.type === 'implicit' && previous && (previous.type === 'shutdown' || previous.type === 'estop') && previous.time === event.time) continue;
         grouped.push({ ...event, texts: [event.text] });
     }
 
@@ -429,6 +431,9 @@ function createEventMarkers(view, theme, { showIdle, showPrints }) {
         if (event.type === 'shutdown') {
             label = 'Shutdown';
             hoverText = event.text.replace(/Shutdown:<br>/i, '');
+        } else if (event.type === 'estop') {
+            label = '⛔ E-STOP';
+            hoverText = event.text.replace(/<br>/g, ': ');
         } else if (event.type === 'implicit') {
             label = 'Implicit Start';
             hoverText = 'Session started after a shutdown.';
@@ -440,7 +445,9 @@ function createEventMarkers(view, theme, { showIdle, showPrints }) {
             hoverText = event.text;
         }
         const color = colors[event.type] || colors.start;
-        shapes.push({ type: 'line', x0: event.time, x1: event.time, y0: 0, y1: 1, yref: 'paper', line: { color, width: 1.5, dash: 'dot' } });
+        // Emergency stops get a solid, heavier line so they stand out from ordinary shutdowns
+        const line = event.type === 'estop' ? { color, width: 2.5 } : { color, width: 1.5, dash: 'dot' };
+        shapes.push({ type: 'line', x0: event.time, x1: event.time, y0: 0, y1: 1, yref: 'paper', line });
         annotations.push({
             x: event.time, y: 1, yref: 'paper', yanchor: 'top', xanchor: 'center', showarrow: false,
             // MCU failures sit next to the shutdown they cause; keep their label on a second row
@@ -663,6 +670,7 @@ const ControlsBar = ({ filename, logData, selectedSession, onSessionChange, sync
     const { sessions, prints, meta, info } = logData;
     const software = [meta.app, meta.version].filter(Boolean).join(' ');
     const mismatched = info.mcus.filter(mcu => mcu.versionMismatch);
+    const estops = logData.events.filter(event => event.type === 'estop');
     return (
         <div className="file-session-container">
             <div className="session-selector">
@@ -718,6 +726,11 @@ const ControlsBar = ({ filename, logData, selectedSession, onSessionChange, sync
                 {meta.timeApproximate && (
                     <span className="log-meta-warning" title="The log has no 'Start printer' line, so the log rollover time was read in your browser's timezone">
                         ⚠ Times may be offset by your timezone difference to the printer
+                    </span>
+                )}
+                {estops.length > 0 && (
+                    <span className="log-meta-warning" title={estops.map(event => `${formatTime(event.time)}: ${event.text.replace(/<br>/g, ' ')}`).join('\n')}>
+                        ⛔ {estops.length} emergency stop{estops.length > 1 ? 's' : ''}
                     </span>
                 )}
                 {mismatched.length > 0 && (
@@ -817,7 +830,7 @@ const LogInfo = ({ logData, onShowLines, onSelectView }) => {
     const LineLink = ({ line, end }) => line >= 0
         ? <button className="link-button" onClick={() => onShowLines(line, end)}>line {line + 1}</button>
         : '—';
-    const eventLabel = { start: 'Start', shutdown: 'Shutdown', implicit: 'Post-shutdown', mcu: 'MCU' };
+    const eventLabel = { start: 'Start', shutdown: 'Shutdown', estop: 'Emergency stop', implicit: 'Post-shutdown', mcu: 'MCU' };
 
     return (
         <div className="log-info">
@@ -864,7 +877,7 @@ const LogInfo = ({ logData, onShowLines, onSelectView }) => {
                                 <td>{formatTime(session.endTime)}</td>
                                 <td>{session.endTime ? formatDuration(session.endTime - session.startTime) : '—'}</td>
                                 <td>{session.dataPointCount}</td>
-                                <td>{session.shutdownReason ? `Shutdown: ${session.shutdownReason}` : ''}</td>
+                                <td>{session.estop ? `⛔ Emergency stop (${session.estop})` : session.shutdownReason ? `Shutdown: ${session.shutdownReason}` : ''}</td>
                                 <td><LineLink line={session.startLine} /></td>
                             </tr>
                         ))}
@@ -879,7 +892,7 @@ const LogInfo = ({ logData, onShowLines, onSelectView }) => {
                         <thead><tr><th>#</th><th>Start</th><th>Duration</th><th>Outcome</th><th>Pauses</th><th>File position</th><th>Log</th><th></th></tr></thead>
                         <tbody>
                             {prints.map(print => (
-                                <tr key={print.id} className={print.outcome === 'shutdown' || print.outcome === 'interrupted' ? 'warn' : ''}>
+                                <tr key={print.id} className={['shutdown', 'estop', 'interrupted'].includes(print.outcome) ? 'warn' : ''}>
                                     <td>{print.id}</td>
                                     <td>{formatTime(print.start)}</td>
                                     <td>{formatDuration(print.end - print.start)}</td>
@@ -901,7 +914,7 @@ const LogInfo = ({ logData, onShowLines, onSelectView }) => {
                     <thead><tr><th>Time</th><th>Type</th><th>Message</th><th>Log</th></tr></thead>
                     <tbody>
                         {events.map((event, k) => (
-                            <tr key={k} className={event.type === 'shutdown' || event.type === 'mcu' ? 'warn' : ''}>
+                            <tr key={k} className={['shutdown', 'estop', 'mcu'].includes(event.type) ? 'warn' : ''}>
                                 <td>{formatTime(event.time)}</td>
                                 <td>{eventLabel[event.type] || event.type}</td>
                                 <td>{event.text.replace(/<br>/g, ' ')}</td>

@@ -24,8 +24,21 @@ const LOGIC_CONSTANTS = {
     IDLE_GAP: 60.0,
     // Version lines logged at startup and on every rollover: [prefix, info key]
     SOFTWARE_LINES: [['App Name: ', 'app'], ['Git version: ', 'version'], ['Branch: ', 'branch'], ['Remote: ', 'remote'],
-        ['Tracked URL: ', 'url'], ['CPU: ', 'cpu'], ['Python: ', 'python']]
+        ['Tracked URL: ', 'url'], ['CPU: ', 'cpu'], ['Python: ', 'python']],
+    // Deliberate shutdowns all log "Shutdown due to <cause>"; anything else a
+    // macro passed to action_emergency_stop() is its own cause
+    ESTOP_CAUSES: [['M112 command', 'M112'], ['webhooks request', 'emergency stop button'], ['kill button!', 'display kill button']]
 };
+
+/**
+ * What triggered an emergency stop, or null for any other shutdown.
+ */
+function describeEstop(reason) {
+    if (!reason.startsWith('Shutdown due to ')) return null;
+    const cause = reason.slice(16).trim();
+    const known = LOGIC_CONSTANTS.ESTOP_CAUSES.find(([message]) => message === cause);
+    return known ? known[1] : `macro: ${cause}`;
+}
 
 /**
  * Parse a time.asctime() string ("Mon Sep 21 15:00:49 2026") to unix seconds.
@@ -613,7 +626,7 @@ function buildPrints(found, clock, sessionStarts, shutdownEvents, lastTime) {
     const stream = [
         ...found.sdcard,
         ...sessionStarts.map(start => ({ line: start.lineIndex, kind: 'restart', time: start.eventTime })),
-        ...shutdownEvents.map(shutdown => ({ line: shutdown.lineIndex, kind: 'shutdown' }))
+        ...shutdownEvents.map(shutdown => ({ line: shutdown.lineIndex, kind: 'shutdown', estop: !!shutdown.estop }))
     ].sort((a, b) => a.line - b.line);
 
     const prints = [];
@@ -626,8 +639,9 @@ function buildPrints(found, clock, sessionStarts, shutdownEvents, lastTime) {
     };
     const closeOpen = (fallbackTime, fallbackLine) => {
         const exit = current.pendingExit;
-        if (exit) close(current.shutdown ? 'shutdown' : 'cancelled', exit.time, exit.line);
-        else close(current.shutdown ? 'shutdown' : 'interrupted', fallbackTime, fallbackLine);
+        const shutdown = current.estop ? 'estop' : 'shutdown';
+        if (exit) close(current.shutdown ? shutdown : 'cancelled', exit.time, exit.line);
+        else close(current.shutdown ? shutdown : 'interrupted', fallbackTime, fallbackLine);
     };
 
     for (const event of stream) {
@@ -635,7 +649,10 @@ function buildPrints(found, clock, sessionStarts, shutdownEvents, lastTime) {
         if (event.kind === 'restart') {
             if (current) closeOpen(time, event.line);
         } else if (event.kind === 'shutdown') {
-            if (current) current.shutdown = true;
+            if (current) {
+                current.shutdown = true;
+                current.estop = current.estop || event.estop;
+            }
         } else if (event.kind === 'start') {
             if (current && event.position > 0 && current.pendingExit) {
                 current.pauses.push([current.pendingExit.time, time]);
@@ -660,6 +677,7 @@ function buildPrints(found, clock, sessionStarts, shutdownEvents, lastTime) {
         print.id = k + 1;
         delete print.finished;
         delete print.shutdown;
+        delete print.estop;
     });
     return prints;
 }
@@ -743,14 +761,15 @@ function parseKlipperLog(logContent) {
         }
 
         if (line.startsWith('Transition to shutdown state: ')) {
-            shutdownEvents.push({ lineIndex: index, reason: line.slice(30).trim() });
+            const reason = line.slice(30).trim();
+            shutdownEvents.push({ lineIndex: index, reason, estop: describeEstop(reason) });
             continue;
         }
 
         if (index > 0 && line.includes('Once the underlying issue is corrected, use the')) {
             const reason = lines[index - 1].trim();
             if (reason && !reason.includes("FIRMWARE_RESTART")) {
-                shutdownEvents.push({ lineIndex: index, reason });
+                shutdownEvents.push({ lineIndex: index, reason, estop: describeEstop(reason) });
             }
             continue;
         }
@@ -824,8 +843,11 @@ function parseKlipperLog(logContent) {
 
         if (firstShutdown) {
             session.shutdownReason = firstShutdown.reason;
+            session.estop = firstShutdown.estop;
             session.endTime = lastTime ?? session.startTime;
-            session.events.push({ time: session.endTime, type: 'shutdown', line: firstShutdown.lineIndex, text: `Shutdown:<br>${firstShutdown.reason}` });
+            session.events.push(firstShutdown.estop
+                ? { time: session.endTime, type: 'estop', line: firstShutdown.lineIndex, text: `Emergency stop:<br>${firstShutdown.estop}` }
+                : { time: session.endTime, type: 'shutdown', line: firstShutdown.lineIndex, text: `Shutdown:<br>${firstShutdown.reason}` });
         } else {
             session.endTime = lastTime ?? (nextStartEvent ? nextStartEvent.eventTime : null);
         }
@@ -913,7 +935,9 @@ function parseKlipperLog(logContent) {
             name = `Session ${session.id} (Implicit)`;
         } else {
             name = `Session ${session.id} (Explicit)`;
-            if (session.shutdownReason) {
+            if (session.estop) {
+                name += ` - Emergency stop (${session.estop})`;
+            } else if (session.shutdownReason) {
                 name += ` - Shutdown: ${session.shutdownReason.substring(0, 20)}...`;
             }
         }
@@ -945,7 +969,7 @@ function getTransferables(result) {
 
 // Functions the web worker needs; App.js injects their source into the worker
 const PARSER_FUNCTIONS = [
-    parseAsctime, newDeviceSets, createStore, getColumn, resolveKey, registerDevice, parseStatsLine,
+    parseAsctime, describeEstop, newDeviceSets, createStore, getColumn, resolveKey, registerDevice, parseStatsLine,
     parseSessionStats, sortStore, detectMaxBuffer, findPrintResets, computeDerivedMetrics, findIdlePeriods,
     newLineEvents, parseConfigDump, scanEventLine, createLineClock, buildStepSeries, buildSettingSeries,
     buildPointSeries, buildPrints, buildLogInfo, parseKlipperLog, getTransferables
