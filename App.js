@@ -12,48 +12,76 @@ function createWorkerBlobURL() {
     const workerLogicString = `
         // The raw log stays in the worker; parsed columns are transferred out
         let logLines = [];
+        // Line numbers of everything but Stats, for the explorer's "Hide Stats lines" view
+        let nonStatsLines = new Int32Array(0);
 
         // Bring in parsing logic
         const LOGIC_CONSTANTS = ${JSON.stringify(LOGIC_CONSTANTS)};
         ${PARSER_FUNCTIONS.map(fn => fn.toString()).join('\n')}
 
+        const SEARCH_MATCH_LIMIT = 10000;
+
+        // Log explorer requests; replies carry the request id back
+        const requests = {
+            // Rows [start, end) of the full log, or of its non-Stats lines
+            lines({ start, end, hideStats }) {
+                const rows = [];
+                for (let row = start; row < end; row++) {
+                    const line = hideStats ? nonStatsLines[row] : row;
+                    if (line === undefined || line >= logLines.length) break;
+                    rows.push([line, logLines[line]]);
+                }
+                return rows;
+            },
+            // Case-insensitive substring search over the whole log
+            search({ query, hideStats }) {
+                const needle = query.toLowerCase();
+                const matches = [];
+                let total = 0;
+                for (let line = 0; line < logLines.length; line++) {
+                    const text = logLines[line];
+                    if (hideStats && text.startsWith('Stats ')) continue;
+                    if (text.toLowerCase().includes(needle)) {
+                        total++;
+                        if (matches.length < SEARCH_MATCH_LIMIT) matches.push(line);
+                    }
+                }
+                return { matches: Int32Array.from(matches), total };
+            }
+        };
+
         // Handle messages from the main thread
         self.onmessage = async (event) => {
-            const { type, data } = event.data;
+            const { type, data, requestId } = event.data;
 
-            switch (type) {
-                case 'parse':
-                    try {
-                        const logContent = await data.file.text();
-                        const result = parseKlipperLog(logContent);
-                        logLines = result.logLines;
-                        delete result.logLines;
-                        self.postMessage({ status: 'success', type: 'parseResult', data: result }, getTransferables(result));
-                    } catch (error) {
-                        self.postMessage({ status: 'error', message: error.message });
+            if (type === 'parse') {
+                try {
+                    const logContent = await data.file.text();
+                    const result = parseKlipperLog(logContent);
+                    logLines = result.logLines;
+                    delete result.logLines;
+                    const nonStats = [];
+                    for (let line = 0; line < logLines.length; line++) {
+                        if (!logLines[line].startsWith('Stats ')) nonStats.push(line);
                     }
-                    break;
+                    nonStatsLines = Int32Array.from(nonStats);
+                    result.lineCount = logLines.length;
+                    // The page gets its own copy for row <-> line lookups
+                    result.nonStatsLines = nonStatsLines.slice();
+                    self.postMessage({ status: 'success', type: 'parseResult', data: result },
+                        [...getTransferables(result), result.nonStatsLines.buffer]);
+                } catch (error) {
+                    self.postMessage({ status: 'error', message: error.message });
+                }
+                return;
+            }
 
-                case 'fetch_lines':
-                    try {
-                        const { line, context, end: rangeEnd } = data;
-                        const start = rangeEnd !== undefined ? line : Math.max(0, line - context);
-                        const end = Math.min(logLines.length, rangeEnd !== undefined ? Math.min(rangeEnd + 1, line + 5000) : line + context + 1);
-                        const slice = logLines.slice(start, end);
-
-                        self.postMessage({
-                            status: 'success',
-                            type: 'logChunk',
-                            data: {
-                                lines: slice,
-                                highlight: line,
-                                offset: start
-                            }
-                        });
-                    } catch (error) {
-                        self.postMessage({ status: 'error', message: 'Failed to fetch log lines.' });
-                    }
-                    break;
+            if (requests[type]) {
+                try {
+                    self.postMessage({ requestId, status: 'success', data: requests[type](data) });
+                } catch (error) {
+                    self.postMessage({ requestId, status: 'error', message: error.message });
+                }
             }
         };
     `;
@@ -1503,47 +1531,306 @@ const ThemeSwitcher = ({ theme, toggleTheme }) => (
 );
 
 /**
- * Log Viewer Component
+ * Log Explorer: the whole log as a virtualized list. Only the rows on screen
+ * are rendered; their text is fetched from the worker in chunks.
  */
-const LogViewer = ({ logViewerData }) => {
-    const { lines, highlight, offset } = logViewerData;
-    const highlightRef = useRef(null);
+const LOG_ROW_HEIGHT = 20;
+const LOG_CHUNK_ROWS = 200;
+const LOG_CHUNK_CACHE = 60;
+// Browsers cap element heights (~17M px in Firefox); taller logs scroll a scaled spacer
+const LOG_MAX_SCROLL_HEIGHT = 8000000;
+
+function formatClock(ms) {
+    return ms === ms ? new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }) : '';
+}
+
+/**
+ * Stats line broken out by device: [{ device, pairs: [[key, value]] }].
+ */
+function parseStatsForDisplay(text) {
+    const m = text.match(/^Stats ([\d.]+):(.*)$/);
+    if (!m) return null;
+    const groups = [{ device: 'host', pairs: [] }];
+    for (const token of m[2].split(' ')) {
+        if (!token) continue;
+        const eq = token.indexOf('=');
+        if (eq < 0) groups.push({ device: token.replace(/:$/, ''), pairs: [] });
+        else groups[groups.length - 1].pairs.push([token.slice(0, eq), token.slice(eq + 1)]);
+    }
+    return { uptime: m[1], groups: groups.filter(group => group.pairs.length) };
+}
+
+function highlightMatches(text, needle) {
+    if (!needle) return text;
+    return highlightText(text, needle);
+}
+
+const LogExplorer = ({ logData, request, target }) => {
+    const [hideStats, setHideStats] = useState(false);
+    const [scrollTop, setScrollTop] = useState(0);
+    const [viewport, setViewport] = useState(0);
+    const [cacheVersion, setCacheVersion] = useState(0);
+    const [selected, setSelected] = useState(null);
+    const [highlightLine, setHighlightLine] = useState(null);
+    const [selectedText, setSelectedText] = useState(null);
+    const [search, setSearch] = useState({ query: '', ran: '', matches: null, total: 0, index: -1, busy: false });
+    const [jumpLine, setJumpLine] = useState('');
+    const [jumpTime, setJumpTime] = useState('');
+    const containerRef = useRef(null);
+    const cache = useRef(new Map());
+    const pending = useRef(new Set());
+    const pendingJump = useRef(null);
+
+    const nonStats = logData.nonStatsLines;
+    const rowCount = hideStats ? nonStats.length : logData.lineCount;
+    const rowToLine = (row) => hideStats ? nonStats[row] : row;
+    const lineToRow = (line) => hideStats ? Math.min(lowerBound(nonStats, line), nonStats.length - 1) : line;
+
+    // Time of the nearest Stats line (or printer start) at or before each line
+    const anchors = useMemo(() => {
+        const pairs = [];
+        for (let i = 0; i < logData.line.length; i++) pairs.push([logData.line[i], logData.time[i]]);
+        for (const session of logData.sessions) pairs.push([session.startLine, session.startTime]);
+        pairs.sort((a, b) => a[0] - b[0]);
+        return { lines: Float64Array.from(pairs, p => p[0]), times: Float64Array.from(pairs, p => p[1]) };
+    }, [logData]);
+    const timeForLine = (line) => {
+        const i = upperBound(anchors.lines, line) - 1;
+        return i >= 0 ? anchors.times[i] : NaN;
+    };
+    const isStatsLine = (line) => {
+        // Stats lines are exactly the lines missing from the non-Stats index
+        const i = lowerBound(nonStats, line);
+        return nonStats[i] !== line;
+    };
+
+    const landmarks = useMemo(() => {
+        const eventLabel = { shutdown: 'Shutdown', estop: 'E-STOP', mcu: 'MCU' };
+        return [
+            ...logData.sessions.map(s => ({ line: s.startLine, label: s.type === 'implicit' ? `Session ${s.id} (post-shutdown)` : `Session ${s.id} start` })),
+            ...logData.prints.flatMap(p => [
+                { line: p.startLine, label: `Print ${p.id} start` },
+                p.endLine >= 0 ? { line: p.endLine, label: `Print ${p.id} end (${p.outcome})` } : null
+            ]),
+            ...logData.events.filter(e => eventLabel[e.type]).map(e => ({ line: e.line, label: `${eventLabel[e.type]}: ${e.text.replace(/<br>/g, ' ').replace(/^(Shutdown|Emergency stop):\s*/, '')}` })),
+            ...logData.info.configs.map(c => ({ line: c.line, label: 'Config dump' }))
+        ].filter(Boolean).sort((a, b) => a.line - b.line);
+    }, [logData]);
+
+    // Scroll geometry (scaled when the log is taller than a browser allows)
+    const contentHeight = rowCount * LOG_ROW_HEIGHT;
+    const spacerHeight = Math.min(contentHeight, LOG_MAX_SCROLL_HEIGHT);
+    const scale = spacerHeight > viewport && contentHeight > spacerHeight ? (contentHeight - viewport) / (spacerHeight - viewport) : 1;
+    const offset = scrollTop * scale;
+    const firstRow = Math.max(0, Math.floor(offset / LOG_ROW_HEIGHT));
+    const lastRow = Math.min(rowCount, firstRow + Math.ceil(viewport / LOG_ROW_HEIGHT) + 1);
 
     useEffect(() => {
-        if (highlightRef.current) {
-            highlightRef.current.scrollIntoView({ behavior: 'auto', block: 'center' });
-        }
-    }, [lines, highlight, offset]);
+        cache.current.clear();
+        pending.current.clear();
+        setCacheVersion(v => v + 1);
+    }, [logData, hideStats]);
 
-    if (!lines || lines.length === 0) {
-        return (
-            <div className="log-viewer-placeholder">
-                Middle-click a point on a chart in the Dashboard to inspect the log.
+    useEffect(() => {
+        const el = containerRef.current;
+        const observer = new ResizeObserver(([entry]) => setViewport(entry.contentRect.height));
+        observer.observe(el);
+        return () => observer.disconnect();
+    }, []);
+
+    // Fetch the chunks around the visible rows
+    useEffect(() => {
+        const first = Math.floor(Math.max(0, firstRow - 50) / LOG_CHUNK_ROWS);
+        const last = Math.floor(Math.min(rowCount - 1, lastRow + 50) / LOG_CHUNK_ROWS);
+        const filter = hideStats;
+        for (let chunk = first; chunk <= last; chunk++) {
+            const key = `${filter}:${chunk}`;
+            if (cache.current.has(key) || pending.current.has(key)) continue;
+            pending.current.add(key);
+            request('lines', { start: chunk * LOG_CHUNK_ROWS, end: (chunk + 1) * LOG_CHUNK_ROWS, hideStats: filter }).then(rows => {
+                pending.current.delete(key);
+                cache.current.set(key, rows);
+                // Keep memory bounded: drop the oldest chunks
+                while (cache.current.size > LOG_CHUNK_CACHE) cache.current.delete(cache.current.keys().next().value);
+                setCacheVersion(v => v + 1);
+            }).catch(() => pending.current.delete(key));
+        }
+    }, [firstRow, lastRow, rowCount, hideStats, cacheVersion, request]);
+
+    const rowData = (row) => {
+        const chunk = cache.current.get(`${hideStats}:${Math.floor(row / LOG_CHUNK_ROWS)}`);
+        return chunk ? chunk[row % LOG_CHUNK_ROWS] : null;
+    };
+
+    const scrollToLine = (line, align = 'center') => {
+        const el = containerRef.current;
+        if (!el) return;
+        const row = lineToRow(line);
+        const y = align === 'top' ? row * LOG_ROW_HEIGHT : row * LOG_ROW_HEIGHT - viewport / 2 + LOG_ROW_HEIGHT / 2;
+        el.scrollTop = Math.max(0, y / scale);
+    };
+
+    // Jumps may need Stats lines shown first; they run once the view has settled
+    const jumpTo = (line, { select = true } = {}) => {
+        if (line === undefined || line === null || line < 0) return;
+        if (hideStats && isStatsLine(line)) setHideStats(false);
+        pendingJump.current = { line, select, highlight: true, align: 'center', needsLine: true };
+        setCacheVersion(v => v + 1);
+    };
+    // Showing or hiding Stats keeps the same part of the log on screen
+    const toggleHideStats = (hide) => {
+        pendingJump.current = { line: rowToLine(firstRow) ?? 0, select: false, highlight: false, align: 'top', needsLine: false };
+        setHideStats(hide);
+    };
+    useEffect(() => {
+        const jump = pendingJump.current;
+        if (!jump || !viewport) return;
+        if (jump.needsLine && hideStats && isStatsLine(jump.line)) return;
+        pendingJump.current = null;
+        scrollToLine(jump.line, jump.align);
+        if (jump.highlight) setHighlightLine(jump.line);
+        if (jump.select) setSelected(jump.line);
+    });
+
+    useEffect(() => {
+        if (target) jumpTo(target.line);
+    }, [target]);
+
+    // Full text of the selected line for the detail pane
+    useEffect(() => {
+        if (selected === null) return setSelectedText(null);
+        let cancelled = false;
+        request('lines', { start: selected, end: selected + 1, hideStats: false }).then(rows => {
+            if (!cancelled) setSelectedText(rows.length ? rows[0][1] : null);
+        });
+        return () => { cancelled = true; };
+    }, [selected, request]);
+
+    const runSearch = async (direction = 1) => {
+        const query = search.query.trim();
+        if (!query) return;
+        let { matches, total, index } = search;
+        if (search.ran !== `${query}\u0000${hideStats}`) {
+            setSearch(prev => ({ ...prev, busy: true }));
+            ({ matches, total } = await request('search', { query, hideStats }));
+            index = -1;
+            // Start from the first match at or after what's on screen
+            const fromLine = rowToLine(firstRow) ?? 0;
+            const next = lowerBound(matches, fromLine);
+            index = direction > 0 ? next - 1 : next;
+        }
+        if (!matches.length) {
+            setSearch(prev => ({ ...prev, ran: `${query}\u0000${hideStats}`, matches, total, index: -1, busy: false }));
+            return;
+        }
+        index = (index + direction + matches.length) % matches.length;
+        setSearch(prev => ({ ...prev, ran: `${query}\u0000${hideStats}`, matches, total, index, busy: false }));
+        jumpTo(matches[index], { select: false });
+    };
+
+    const [minTime, maxTime] = logData.time.length ? [logData.time[0], logData.time[logData.time.length - 1]] : [NaN, NaN];
+    // datetime-local wants local wall time without a zone
+    const toLocalInput = (ms) => new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+    const jumpToTime = () => {
+        const t = new Date(jumpTime || toLocalInput(minTime)).getTime();
+        if (!(t === t) || !logData.time.length) return;
+        const i = Math.min(lowerBound(logData.time, t), logData.time.length - 1);
+        jumpTo(logData.line[i]);
+    };
+
+    const needle = search.ran ? search.query.trim().toLowerCase() : '';
+    const currentMatch = search.matches && search.index >= 0 ? search.matches[search.index] : null;
+    const rows = [];
+    for (let row = firstRow; row < lastRow; row++) {
+        const data = rowData(row);
+        const line = data ? data[0] : rowToLine(row);
+        const text = data ? data[1] : '';
+        const classes = ['log-row'];
+        if (text.startsWith('Stats ')) classes.push('stats');
+        if (line === highlightLine) classes.push('target');
+        if (line === selected) classes.push('selected');
+        if (line === currentMatch) classes.push('current-match');
+        rows.push(
+            <div key={line} className={classes.join(' ')} style={{ top: scrollTop + row * LOG_ROW_HEIGHT - offset }}
+                onClick={() => setSelected(line)}>
+                <span className="log-row-number">{line + 1}</span>
+                <span className="log-row-time" title={formatTime(timeForLine(line))}>{formatClock(timeForLine(line))}</span>
+                <span className="log-row-text">{data ? highlightMatches(text, needle) : '…'}</span>
             </div>
         );
     }
 
+    const stats = selectedText ? parseStatsForDisplay(selectedText) : null;
+
     return (
-        <div className="log-viewer-container">
-            <pre>
-                {lines.map((line, index) => {
-                    const lineNumber = offset + index;
-                    const isHighlighted = lineNumber === highlight;
-                    return (
-                        <div
-                            key={lineNumber}
-                            ref={isHighlighted ? highlightRef : null}
-                            className={`log-line ${isHighlighted ? 'highlighted' : ''}`}
-                        >
-                            <span className="line-number">{lineNumber + 1}</span>
-                            <span className="line-content">{line}</span>
+        <div className="log-explorer">
+            <div className="explorer-toolbar">
+                <form onSubmit={e => { e.preventDefault(); jumpTo(parseInt(jumpLine, 10) - 1); }}>
+                    <input type="number" min="1" max={logData.lineCount} placeholder="Line #" value={jumpLine} onChange={e => setJumpLine(e.target.value)} />
+                    <button type="submit">Go</button>
+                </form>
+                {logData.time.length > 0 && (
+                    <form onSubmit={e => { e.preventDefault(); jumpToTime(); }} title="Jump to the first Stats line at or after this time">
+                        <input type="datetime-local" step="1" min={toLocalInput(minTime)} max={toLocalInput(maxTime)}
+                            value={jumpTime || toLocalInput(minTime)} onChange={e => setJumpTime(e.target.value)} />
+                        <button type="submit">Go to time</button>
+                    </form>
+                )}
+                <select value="" onChange={e => { if (e.target.value !== '') jumpTo(+e.target.value); }}>
+                    <option value="">Jump to…</option>
+                    {landmarks.map((mark, k) => (
+                        <option key={k} value={mark.line}>{`${formatClock(timeForLine(mark.line))}  ${mark.label}`}</option>
+                    ))}
+                </select>
+                <label className="explorer-toggle" title="Stats lines are about half the log; hide them to read the events">
+                    <input type="checkbox" checked={hideStats} onChange={e => toggleHideStats(e.target.checked)} /> Hide Stats lines
+                </label>
+                <form className="explorer-search" onSubmit={e => { e.preventDefault(); runSearch(1); }}>
+                    <input type="search" placeholder="Search the log…" value={search.query}
+                        onChange={e => setSearch(prev => ({ ...prev, query: e.target.value }))}
+                        onKeyDown={e => { if (e.key === 'Enter' && e.shiftKey) { e.preventDefault(); runSearch(-1); } }} />
+                    <button type="button" onClick={() => runSearch(-1)} title="Previous match (Shift+Enter)">↑</button>
+                    <button type="submit" title="Next match (Enter)">↓</button>
+                    <span className="explorer-count">
+                        {search.busy ? 'Searching…' : search.matches ? (search.total === 0 ? 'No matches'
+                            : `${search.index + 1} / ${search.total.toLocaleString()}${search.total > search.matches.length ? ` (first ${search.matches.length.toLocaleString()})` : ''}`) : ''}
+                    </span>
+                </form>
+            </div>
+            <div className="log-scroll" ref={containerRef} onScroll={e => setScrollTop(e.currentTarget.scrollTop)}>
+                <div className="log-spacer" style={{ height: spacerHeight }}>{rows}</div>
+            </div>
+            {selected !== null && (
+                <div className="log-detail">
+                    <div className="log-detail-header">
+                        <strong>Line {selected + 1}</strong>
+                        <span>{formatTime(timeForLine(selected))}</span>
+                        {stats && <span>uptime {stats.uptime}s</span>}
+                        <button className="link-button" onClick={() => scrollToLine(selected)}>scroll to</button>
+                        <button className="link-button" onClick={() => setSelected(null)}>close</button>
+                    </div>
+                    {stats ? (
+                        <div className="log-detail-stats">
+                            {stats.groups.map((group, k) => (
+                                <div key={k} className="stats-group">
+                                    <div className="stats-device">{group.device}</div>
+                                    <div className="stats-pairs">
+                                        {group.pairs.map(([key, value]) => (
+                                            <span key={key} className="stats-pair"><span className="stats-key">{key}</span>={value}</span>
+                                        ))}
+                                    </div>
+                                </div>
+                            ))}
                         </div>
-                    );
-                })}
-            </pre>
+                    ) : (
+                        <pre className="log-detail-text">{selectedText ?? '…'}</pre>
+                    )}
+                </div>
+            )}
         </div>
     );
 };
+
 
 
 /**
@@ -1568,7 +1855,10 @@ const App = () => {
     const [showIdle, setShowIdle] = useState(true);
     const [showPrints, setShowPrints] = useState(true);
     const [activeTab, setActiveTab] = useState(getTabFromHash);
-    const [logViewerData, setLogViewerData] = useState({ lines: [], highlight: -1, offset: 0 });
+    // Line the Log Explorer should jump to (from chart clicks and log links)
+    const [explorerTarget, setExplorerTarget] = useState(null);
+    const pendingRequests = useRef(new Map());
+    const nextRequestId = useRef(1);
     const workerRef = useRef(null);
 
     useEffect(() => {
@@ -1588,7 +1878,13 @@ const App = () => {
         workerRef.current = new Worker(workerUrl);
 
         workerRef.current.onmessage = (event) => {
-            const { status, type, data, message } = event.data;
+            const { status, type, data, message, requestId } = event.data;
+            if (requestId) {
+                const request = pendingRequests.current.get(requestId);
+                pendingRequests.current.delete(requestId);
+                if (request) status === 'error' ? request.reject(new Error(message)) : request.resolve(data);
+                return;
+            }
             if (status === 'error') {
                 setIsLoading(false);
                 setError(message);
@@ -1602,10 +1898,7 @@ const App = () => {
                     setError(null);
                     setSelectedSession('all');
                     window.location.hash = 'dashboard';
-                    setLogViewerData({ lines: [], highlight: -1, offset: 0 });
-                    break;
-                case 'logChunk':
-                    setLogViewerData(data);
+                    setExplorerTarget(null);
                     break;
             }
         };
@@ -1626,24 +1919,20 @@ const App = () => {
     
     const handleSessionChange = (sessionId) => setSelectedSession(sessionId);
 
-    const handlePointClick = useCallback((lineNum) => {
-        if (lineNum !== undefined) {
-            window.location.hash = 'logExplorer';
-            workerRef.current.postMessage({
-                type: 'fetch_lines',
-                data: { line: lineNum, context: 100 } // Fetch 100 lines before and after
-            });
-        }
-    }, []); // Empty dependency array as it has no external dependencies
+    // Request/response calls into the worker (log lines, search)
+    const workerRequest = useCallback((type, data) => new Promise((resolve, reject) => {
+        const requestId = nextRequestId.current++;
+        pendingRequests.current.set(requestId, { resolve, reject });
+        workerRef.current.postMessage({ type, data, requestId });
+    }), []);
 
-    // Show a line range (e.g. a config dump) in the log explorer
-    const handleShowLines = useCallback((line, end) => {
+    // Open the Log Explorer at a line (chart middle-clicks, Log Info and Config links)
+    const handleShowLines = useCallback((line) => {
+        if (line === undefined || line < 0) return;
+        setExplorerTarget({ line, nonce: Date.now() });
         window.location.hash = 'logExplorer';
-        workerRef.current.postMessage({
-            type: 'fetch_lines',
-            data: end !== undefined ? { line, end } : { line, context: 100 }
-        });
     }, []);
+    const handlePointClick = handleShowLines;
 
     const handleSelectView = (selection) => {
         setSelectedSession(selection);
@@ -1660,7 +1949,7 @@ const App = () => {
     const currentTab = activeTab === 'config' && !hasConfig ? 'dashboard' : activeTab;
 
     return (
-        <div className="app-container">
+        <div className={`app-container ${logData && currentTab === 'logExplorer' ? 'fill-viewport' : ''}`}>
             <header className="app-header">
                 <div className="header-content">
                     <h1>Klipper Log Visualizer 📈</h1>
@@ -1721,7 +2010,7 @@ const App = () => {
                                 <LogInfo logData={logData} onShowLines={handleShowLines} onSelectView={handleSelectView} />
                             )}
                             {currentTab === 'logExplorer' && (
-                                <LogViewer logViewerData={logViewerData} />
+                                <LogExplorer logData={logData} request={workerRequest} target={explorerTarget} />
                             )}
                         </div>
                     </div>
