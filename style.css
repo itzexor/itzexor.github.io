@@ -352,12 +352,103 @@ main {
 }
 
 /* Plotly Chart Wrapper & Container */
+.chart-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 15px;
+}
+
 .plotly-wrapper {
+    position: relative;
+    grid-column: 1 / -1;
     padding: 10px;
     border-radius: 8px;
     background-color: var(--surface-color);
     box-shadow: 0 3px 10px rgba(0, 0, 0, 0.1);
-    margin-bottom: 10px;
+}
+
+.plotly-wrapper.half {
+    grid-column: auto / span 1;
+}
+
+@media (max-width: 900px) {
+    .plotly-wrapper.half {
+        grid-column: 1 / -1;
+    }
+}
+
+/* The chart being dragged, and the edge of the card (or row) where it will land */
+.plotly-wrapper.dragging {
+    opacity: 0.4;
+}
+
+.plotly-wrapper.drop-above {
+    box-shadow: 0 -4px 0 var(--primary-color), 0 3px 10px rgba(0, 0, 0, 0.1);
+}
+
+.plotly-wrapper.drop-below {
+    box-shadow: 0 4px 0 var(--primary-color), 0 3px 10px rgba(0, 0, 0, 0.1);
+}
+
+.plotly-wrapper.drop-left {
+    box-shadow: -4px 0 0 var(--primary-color), 0 3px 10px rgba(0, 0, 0, 0.1);
+}
+
+.plotly-wrapper.drop-right {
+    box-shadow: 4px 0 0 var(--primary-color), 0 3px 10px rgba(0, 0, 0, 0.1);
+}
+
+.chart-toolbar {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    z-index: 5;
+    display: flex;
+    gap: 4px;
+    opacity: 0.35;
+    transition: opacity 0.15s;
+}
+
+.plotly-wrapper:hover .chart-toolbar {
+    opacity: 1;
+}
+
+.chart-toolbar button,
+.chart-toolbar .drag-handle {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    background-color: var(--bg-color);
+    color: var(--text-color);
+    font-size: 12px;
+    line-height: 20px;
+    text-align: center;
+    cursor: pointer;
+    user-select: none;
+}
+
+.chart-toolbar .drag-handle {
+    cursor: grab;
+}
+
+.layout-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.9em;
+}
+
+.chip {
+    padding: 3px 10px;
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    background-color: var(--surface-color);
+    color: var(--text-color);
+    cursor: pointer;
+    font: inherit;
 }
 
 .plotly-chart-container {

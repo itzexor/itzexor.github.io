@@ -92,7 +92,7 @@ const PLOT_COLORS = {
     dark: { text: '#f5f5f5', grid: 'rgba(255, 255, 255, 0.3)', zeroline: 'rgba(255, 255, 255, 0.45)', primary: '#4fc3f7' }
 };
 
-const PLOT_CONFIG = { responsive: true, displayModeBar: true, displaylogo: false, doubleClick: false, modeBarButtonsToRemove: ['lasso2d', 'select2d'] };
+const PLOT_CONFIG = { responsive: false, displayModeBar: true, displaylogo: false, doubleClick: false, modeBarButtonsToRemove: ['lasso2d', 'select2d'] };
 
 /**
  * Plotly chart basic settings.
@@ -100,7 +100,8 @@ const PLOT_CONFIG = { responsive: true, displayModeBar: true, displaylogo: false
 function getBaseLayout(theme) {
     const colors = PLOT_COLORS[theme] || PLOT_COLORS.light;
     return {
-        title: { text: '', font: { color: colors.text, size: 16 }, x: 0.05, xanchor: 'left' },
+        // Start the title clear of the card's toolbar (drag handle, width, hide)
+        title: { text: '', font: { color: colors.text, size: 16 }, xref: 'container', x: 0, xanchor: 'left', pad: { l: 70 } },
         paper_bgcolor: 'rgba(0,0,0,0)',
         plot_bgcolor: 'rgba(0,0,0,0)',
         font: { color: colors.text, size: 12 },
@@ -277,6 +278,7 @@ const PlotlyChart = React.memo(({ chart, theme, markers, data, view, range, sync
     const [visible, setVisible] = useState(false);
     const [localRange, setLocalRange] = useState(null);
     const [uiRevision, setUiRevision] = useState(0);
+    const [size, setSize] = useState(null);
     const drawCount = useRef(0);
     const handlers = useRef({});
     handlers.current = { syncZoom, onRangeChange, onPointClick };
@@ -290,6 +292,16 @@ const PlotlyChart = React.memo(({ chart, theme, markers, data, view, range, sync
     useEffect(() => {
         const plotDiv = chartRef.current;
         return () => Plotly.purge(plotDiv);
+    }, []);
+
+    // Redraw (and re-downsample) when the card changes size, e.g. half/full width or window resize
+    useEffect(() => {
+        const observer = new ResizeObserver(([entry]) => {
+            const width = Math.round(entry.contentRect.width), height = Math.round(entry.contentRect.height);
+            setSize(prev => prev && prev.width === width && prev.height === height ? prev : { width, height });
+        });
+        observer.observe(chartRef.current);
+        return () => observer.disconnect();
     }, []);
 
     useEffect(() => setLocalRange(null), [view, syncZoom]);
@@ -306,14 +318,16 @@ const PlotlyChart = React.memo(({ chart, theme, markers, data, view, range, sync
     }, [chart, theme, markers]);
 
     useEffect(() => {
-        if (!visible || !range) return;
+        if (!visible || !range || !size || !size.width) return;
         const plotDiv = chartRef.current;
         const viewRange = localRange || range;
-        const traces = buildTraces(chart.series, data, view, viewRange, plotDiv.clientWidth);
+        const traces = buildTraces(chart.series, data, view, viewRange, size.width);
         // Plotly writes GUI changes (zoom, pan) back into the layout it's given, so it gets its own copy
         const plotLayout = structuredClone(layout);
         // Keep legend toggles and y zoom across redraws, but always apply our x range
         plotLayout.uirevision = `${chart.key}:${uiRevision}`;
+        plotLayout.width = size.width;
+        plotLayout.height = size.height;
         Object.assign(plotLayout.xaxis, { range: [...viewRange], autorange: false, uirevision: drawCount.current++ });
         Plotly.react(plotDiv, traces, plotLayout, PLOT_CONFIG);
 
@@ -344,7 +358,7 @@ const PlotlyChart = React.memo(({ chart, theme, markers, data, view, range, sync
                 handlers.current.onPointClick(lineNum);
             }
         });
-    }, [visible, chart, layout, data, view, range, localRange, uiRevision]);
+    }, [visible, chart, layout, data, view, range, localRange, uiRevision, size]);
 
     return <div ref={chartRef} className="plotly-chart-container"></div>;
 });
@@ -784,20 +798,114 @@ function formatUtcOffset(tzOffset) {
 }
 
 /**
+ * Dashboard layout: rows of one or two chart ids (two sit side by side at
+ * half width) plus hidden ids, kept in localStorage so it carries over to
+ * other logs from the same printer.
+ */
+const LAYOUT_STORAGE_KEY = 'klippy-log-visualizer.dashboard-layout';
+const EMPTY_LAYOUT = { rows: [], hidden: [] };
+
+function loadDashboardLayout() {
+    try {
+        const saved = JSON.parse(localStorage.getItem(LAYOUT_STORAGE_KEY));
+        if (saved && Array.isArray(saved.rows)) return { rows: saved.rows, hidden: saved.hidden || [] };
+    } catch (e) {
+        // Storage unavailable or corrupt: start from the default layout
+    }
+    return EMPTY_LAYOUT;
+}
+
+function saveDashboardLayout(layout) {
+    try {
+        localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(layout));
+    } catch (e) {
+        // Not persisted (private mode, blocked storage); the layout still applies this session
+    }
+}
+
+/**
+ * Rows of chart ids for the charts in view. Saved rows keep their order and
+ * pairing; a chart the saved layout doesn't know gets its own row right
+ * after the chart it follows by default, so new sensors land next to the
+ * other sensors.
+ */
+function arrangeRows(charts, savedRows) {
+    const known = new Set(charts.map(chart => chart.key));
+    const rows = savedRows.map(row => row.filter(id => known.has(id))).filter(row => row.length);
+    const placed = new Set(rows.flat());
+    charts.forEach((chart, k) => {
+        if (placed.has(chart.key)) return;
+        let at = 0;
+        for (let j = k - 1; j >= 0; j--) {
+            const row = rows.findIndex(ids => ids.includes(charts[j].key));
+            if (row >= 0) {
+                at = row + 1;
+                break;
+            }
+        }
+        rows.splice(at, 0, [chart.key]);
+        placed.add(chart.key);
+    });
+    return rows;
+}
+
+/**
+ * Move chart `id` next to `targetId`: above/below as its own full-width row,
+ * or left/right to share the target's row. A partner the target already had
+ * keeps its side but moves to a row of its own.
+ */
+function moveInRows(rows, id, targetId, zone) {
+    const next = rows.map(row => row.filter(x => x !== id)).filter(row => row.length);
+    const at = next.findIndex(row => row.includes(targetId));
+    if (at < 0) return rows;
+    if (zone === 'above' || zone === 'below') {
+        next.splice(zone === 'above' ? at : at + 1, 0, [id]);
+        return next;
+    }
+    const row = next[at];
+    const replacement = [zone === 'left' ? [id, targetId] : [targetId, id]];
+    const partner = row.find(x => x !== targetId);
+    if (partner !== undefined) {
+        if (row.indexOf(partner) < row.indexOf(targetId)) replacement.unshift([partner]);
+        else replacement.push([partner]);
+    }
+    next.splice(at, 1, ...replacement);
+    return next;
+}
+
+/**
+ * Where a drop on a card lands, from the pointer position: the outer quarters
+ * pair the charts side by side, otherwise the top or bottom half places a
+ * full-width row above or below.
+ */
+function dropZoneAt(rect, clientX, clientY) {
+    const x = (clientX - rect.left) / rect.width;
+    if (x < 0.25) return 'left';
+    if (x > 0.75) return 'right';
+    return clientY < rect.top + rect.height / 2 ? 'above' : 'below';
+}
+
+/**
  * Actual Chart Data Handling
  */
 const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange, syncZoom, onSyncZoomToggle, showIdle, onShowIdleToggle, showPrints, onShowPrintsToggle, onPointClick }) => {
   const [xAxisRange, setXAxisRange] = useState(null);
+  const [layout, setLayout] = useState(loadDashboardLayout);
+  const [dragging, setDragging] = useState(null);
+  const [dropTarget, setDropTarget] = useState(null);
 
   useEffect(() => {
       setXAxisRange(null);
   }, [logData, selectedSession]);
+
+  useEffect(() => saveDashboardLayout(layout), [layout]);
 
   const view = useMemo(() => getView(logData, selectedSession), [logData, selectedSession]);
   const data = useMemo(() => ({ time: logData.time, line: logData.line }), [logData]);
   const markers = useMemo(() => createEventMarkers(view, theme, { showIdle, showPrints }), [view, theme, showIdle, showPrints]);
   const resolved = useMemo(() => builtinChartSpecs(logData).map(spec => ({ spec, series: resolveSeries(spec, logData) })), [logData]);
   const charts = useMemo(() => view.timeRange ? chartsForView(resolved, view) : [], [resolved, view]);
+  const rows = useMemo(() => arrangeRows(charts, layout.rows), [charts, layout.rows]);
 
   // Start bounded to the data (plus nearby event markers) rather than letting
   // Plotly autorange over every shape and annotation.
@@ -816,6 +924,65 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
   const handleRangeChange = useCallback((range) => setXAxisRange(range), []);
 
   const range = (syncZoom && xAxisRange) || defaultRange;
+
+  const toggleHidden = (id) => setLayout(prev => ({
+      ...prev,
+      hidden: prev.hidden.includes(id) ? prev.hidden.filter(x => x !== id) : [...prev.hidden, id]
+  }));
+  const resetLayout = () => setLayout(EMPTY_LAYOUT);
+
+  const moveChart = (id, targetId, zone) => {
+      if (id === targetId) return;
+      const moved = moveInRows(rows, id, targetId, zone);
+      // Keep rows of charts this log doesn't have, so other printers' layouts survive
+      const shown = new Set(charts.map(chart => chart.key));
+      setLayout(prev => ({
+          ...prev,
+          rows: [...moved, ...prev.rows.map(row => row.filter(x => !shown.has(x))).filter(row => row.length)]
+      }));
+  };
+
+  const handleDragStart = (e, id) => {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', id);
+      const card = e.currentTarget.closest('.plotly-wrapper');
+      if (card) e.dataTransfer.setDragImage(card, 20, 20);
+      // Changing the DOM inside dragstart cancels the drag in Chrome; show the drop zones right after
+      setTimeout(() => setDragging(id), 0);
+  };
+  const handleDragOver = (e, id) => {
+      if (!dragging || dragging === id) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      const zone = dropZoneAt(e.currentTarget.getBoundingClientRect(), e.clientX, e.clientY);
+      if (!dropTarget || dropTarget.id !== id || dropTarget.zone !== zone) setDropTarget({ id, zone });
+  };
+  const handleDrop = (e, id) => {
+      e.preventDefault();
+      if (dragging && dropTarget && dropTarget.id === id) moveChart(dragging, id, dropTarget.zone);
+      setDragging(null);
+      setDropTarget(null);
+  };
+  const handleDragEnd = () => {
+      setDragging(null);
+      setDropTarget(null);
+  };
+
+  const chartByKey = new Map(charts.map(chart => [chart.key, chart]));
+  const hiddenCharts = charts.filter(chart => layout.hidden.includes(chart.key));
+  const customized = layout.rows.length > 0 || layout.hidden.length > 0;
+  // A chart alone in its row (e.g. its partner is hidden) is full width
+  // Above/below lands as a full-width row, so the whole target row gets the edge highlight
+  const targetRow = dropTarget && rows.find(row => row.includes(dropTarget.id));
+  const dropEdge = (id) => {
+      if (!dropTarget) return '';
+      if (dropTarget.zone === 'above' || dropTarget.zone === 'below') return targetRow && targetRow.includes(id) ? `drop-${dropTarget.zone}` : '';
+      return dropTarget.id === id ? `drop-${dropTarget.zone}` : '';
+  };
+  const cards = rows.flatMap(row => {
+      const shown = row.filter(id => !layout.hidden.includes(id));
+      return shown.map(id => ({ chart: chartByKey.get(id), half: shown.length === 2 }));
+  });
 
   return (
     <div className="dashboard">
@@ -836,21 +1003,40 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
               This log contains no <code>Stats</code> lines. They are only logged while the printer is active, and Kalico can disable them with <code>log_statistics: False</code> or <code>minimal_logging: True</code> in <code>[danger_options]</code>.
           </div>
       )}
-      {charts.map((chart) => (
-          <div key={chart.key} className="plotly-wrapper" data-chart={chart.key}>
-              <PlotlyChart
-                  chart={chart}
-                  theme={theme}
-                  markers={markers}
-                  data={data}
-                  view={view}
-                  range={range}
-                  syncZoom={syncZoom}
-                  onRangeChange={handleRangeChange}
-                  onPointClick={onPointClick}
-              />
+      {(hiddenCharts.length > 0 || customized) && (
+          <div className="layout-bar">
+              {hiddenCharts.length > 0 && <span>Hidden charts:</span>}
+              {hiddenCharts.map(chart => (
+                  <button key={chart.key} className="chip" title="Show this chart again" onClick={() => toggleHidden(chart.key)}>
+                      {chart.title} ↺
+                  </button>
+              ))}
+              {customized && <button className="link-button" onClick={resetLayout}>Reset layout</button>}
           </div>
-      ))}
+      )}
+      <div className="chart-grid">
+          {cards.map(({ chart, half }) => (
+              <div key={chart.key} className={`plotly-wrapper ${half ? 'half' : ''} ${dragging === chart.key ? 'dragging' : ''} ${dropEdge(chart.key)}`}
+                  data-chart={chart.key} onDragOver={e => handleDragOver(e, chart.key)} onDrop={e => handleDrop(e, chart.key)}>
+                  <div className="chart-toolbar">
+                      <span className="drag-handle" draggable="true" title="Drag onto another chart to move it"
+                          onDragStart={e => handleDragStart(e, chart.key)} onDragEnd={handleDragEnd}>⠿</span>
+                      <button title="Hide chart" onClick={() => toggleHidden(chart.key)}>✕</button>
+                  </div>
+                  <PlotlyChart
+                      chart={chart}
+                      theme={theme}
+                      markers={markers}
+                      data={data}
+                      view={view}
+                      range={range}
+                      syncZoom={syncZoom}
+                      onRangeChange={handleRangeChange}
+                      onPointClick={onPointClick}
+                  />
+              </div>
+          ))}
+      </div>
     </div>
   );
 };
