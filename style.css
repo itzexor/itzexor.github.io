@@ -482,3 +482,57 @@ main {
         margin: 10px auto;
     }
 }
+
+/* =============== LOG INFO =============== */
+.log-info {
+    display: flex;
+    flex-direction: column;
+    gap: 15px;
+    margin-top: 15px;
+}
+
+.log-info section {
+    padding: 12px 20px;
+    border-radius: 8px;
+    background-color: var(--surface-color);
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.1);
+    overflow-x: auto;
+}
+
+.log-info h3 {
+    margin: 0 0 10px;
+    color: var(--primary-color);
+}
+
+.log-info table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9em;
+}
+
+.log-info th,
+.log-info td {
+    text-align: left;
+    padding: 5px 10px;
+    border-bottom: 1px solid var(--border-color);
+    vertical-align: top;
+}
+
+.log-info tbody th {
+    width: 180px;
+    font-weight: 500;
+}
+
+.log-info tr.warn td {
+    color: var(--error-text);
+}
+
+.link-button {
+    background: none;
+    border: none;
+    padding: 0;
+    color: var(--primary-color);
+    text-decoration: underline;
+    cursor: pointer;
+    font: inherit;
+}

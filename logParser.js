@@ -21,7 +21,10 @@ const LOGIC_CONSTANTS = {
     // Stats are logged every second while anything is active (heater target or
     // above 50C, queued motion, SD print). A longer silence is an idle period:
     // it is shaded and traces are broken across it.
-    IDLE_GAP: 60.0
+    IDLE_GAP: 60.0,
+    // Version lines logged at startup and on every rollover: [prefix, info key]
+    SOFTWARE_LINES: [['App Name: ', 'app'], ['Git version: ', 'version'], ['Branch: ', 'branch'], ['Remote: ', 'remote'],
+        ['Tracked URL: ', 'url'], ['CPU: ', 'cpu'], ['Python: ', 'python']]
 };
 
 /**
@@ -326,6 +329,364 @@ function findIdlePeriods(time, n) {
     return periods;
 }
 
+function newLineEvents() {
+    const number = '(-?\\d+(?:\\.\\d+)?)';
+    return {
+        limits: [], pressureAdvance: [], sdcard: [], heater: [], mcu: [], clockResets: [], configs: [], software: {}, mcus: {},
+        patterns: {
+            limitPair: new RegExp(`([a-z_]+): ${number}`, 'g'),
+            continuation: new RegExp(`^([a-z_]+): ${number}$`),
+            pressureAdvance: new RegExp(`^(\\S+): pressure_advance: ${number}(?: pressure_advance_smooth_time: ${number})?\\s*$`),
+            smoothTime: new RegExp(`^pressure_advance_smooth_time: ${number}$`)
+        }
+    };
+}
+
+/**
+ * "===== Config file =====" dump: the merged config (includes and SAVE_CONFIG
+ * resolved) as section -> key -> value strings. Returns the dump and the index
+ * of its closing line.
+ */
+function parseConfigDump(lines, index) {
+    const sections = {};
+    let current = null, end = index + 1;
+    for (; end < lines.length; end++) {
+        const line = lines[end];
+        if (line === '=======================') break;
+        const section = line.match(/^\[([^\]]+)\]\s*$/);
+        if (section) {
+            current = sections[section[1]] = sections[section[1]] || {};
+            continue;
+        }
+        const kv = current && line.match(/^([A-Za-z0-9_]+)\s*[=:]\s*(.*)$/);
+        if (kv) current[kv[1]] = kv[2].trim();
+    }
+    return { dump: { line: index, endLine: end, sections }, end };
+}
+
+/**
+ * Pick out the non-Stats lines worth charting or listing. Returns the index of
+ * the last line consumed (multi-line messages consume their continuations).
+ */
+function scanEventLine(lines, index, found) {
+    const line = lines[index];
+    const patterns = found.patterns;
+    let m;
+
+    if (line.startsWith('toolhead: ')) {
+        const values = {};
+        for (const pair of line.slice(10).matchAll(patterns.limitPair)) values[pair[1]] = +pair[2];
+        // Klipper logs one "key: value" per line; Kalico puts them all on one line
+        let next = index + 1;
+        for (; next < lines.length && next <= index + 12; next++) {
+            const kv = lines[next].match(patterns.continuation);
+            if (!kv) break;
+            values[kv[1]] = +kv[2];
+        }
+        found.limits.push({ line: index, values });
+        return next - 1;
+    }
+
+    if (line.includes(': pressure_advance: ')) {
+        m = line.match(patterns.pressureAdvance);
+        if (m) {
+            const values = { pressure_advance: +m[2] };
+            let last = index;
+            if (m[3] !== undefined) {
+                values.pressure_advance_smooth_time = +m[3];
+            } else {
+                const kv = (lines[index + 1] || '').match(patterns.smoothTime);
+                if (kv) {
+                    values.pressure_advance_smooth_time = +kv[1];
+                    last = index + 1;
+                }
+            }
+            found.pressureAdvance.push({ line: index, name: m[1], values });
+            return last;
+        }
+    }
+
+    if (line.startsWith('Starting SD card print (position ')) {
+        found.sdcard.push({ line: index, kind: 'start', position: parseInt(line.slice(33), 10) });
+    } else if (line.startsWith('Finished SD card print')) {
+        found.sdcard.push({ line: index, kind: 'finish' });
+    } else if (line.startsWith('Exiting SD card print (position ')) {
+        found.sdcard.push({ line: index, kind: 'exit', position: parseInt(line.slice(32), 10) });
+    } else if (line.startsWith('Heater ') && (m = line.match(/^Heater (\S+) (approaching new target of|within range of) (-?[\d.]+)/))) {
+        found.heater.push({ line: index, heater: m[1], kind: m[2] === 'within range of' ? 'in_range' : 'target_set', value: +m[3] });
+    } else if (line.startsWith('Timeout with MCU ') && (m = line.match(/^Timeout with MCU '([^']+)' \(eventtime=([\d.]+)\)/))) {
+        found.mcu.push({ line: index, mcu: m[1], eventtime: +m[2], text: `Timeout with MCU '${m[1]}'` });
+    } else if (line.startsWith('MCU ') && (m = line.match(/^MCU '([^']+)' (disconnected|shutdown): (.*)$/))) {
+        // Every MCU reports "Command request" when the host shuts it down; the host shutdown already covers that
+        if (m[3] !== 'Command request') found.mcu.push({ line: index, mcu: m[1], text: line.trim() });
+    } else if (line.startsWith('Unable to issue reset command on MCU ')) {
+        found.mcu.push({ line: index, mcu: (line.match(/'([^']+)'/) || [])[1] || null, text: line.trim() });
+    } else if (line === "b'Got EOF when reading from device'") {
+        found.mcu.push({ line: index, mcu: null, text: 'Serial device closed (EOF)' });
+    } else if (line.startsWith('Resetting prediction variance ') && (m = line.match(/^Resetting prediction variance ([\d.]+): freq=(\d+) diff=(-?\d+) stddev=([\d.]+)/))) {
+        found.clockResets.push({ line: index, eventtime: +m[1], freq: +m[2], diff: +m[3], stddev: +m[4] });
+    } else if (line.startsWith('Loaded MCU ') && (m = line.match(/^Loaded MCU '([^']+)' (\d+) commands \((.*?) \/ (.*)\)\s*$/))) {
+        const mcu = found.mcus[m[1]] = found.mcus[m[1]] || { name: m[1] };
+        Object.assign(mcu, { commands: +m[2], version: m[3].trim(), build: m[4].trim(), line: index });
+    } else if (line.startsWith('MCU ') && (m = line.match(/^MCU '([^']+)' config: (.*)$/))) {
+        const mcu = found.mcus[m[1]] = found.mcus[m[1]] || { name: m[1] };
+        const config = {};
+        for (const token of m[2].split(' ')) {
+            const eq = token.indexOf('=');
+            if (eq > 0) config[token.slice(0, eq)] = token.slice(eq + 1);
+        }
+        mcu.chip = config.MCU || null;
+        mcu.clockFreq = config.CLOCK_FREQ ? +config.CLOCK_FREQ : null;
+    } else if (line === '===== Config file =====') {
+        const { dump, end } = parseConfigDump(lines, index);
+        found.configs.push(dump);
+        return end;
+    } else {
+        const software = LOGIC_CONSTANTS.SOFTWARE_LINES.find(([prefix]) => line.startsWith(prefix));
+        if (software) found.software[software[1]] = line.slice(software[0].length).trim().replace(/^'(.*)'$/, '$1');
+    }
+    return index;
+}
+
+/**
+ * Most log lines carry no timestamp. Place them by line number between the
+ * nearest time anchors (Stats lines and printer starts). Inside an idle gap the
+ * printer usually woke up because of the line itself (a print or heater
+ * start), so it is placed at the end of the gap.
+ */
+function createLineClock(store, n, sessionStarts) {
+    const count = n + sessionStarts.length;
+    const order = new Int32Array(count);
+    const lineOf = new Float64Array(count), timeOf = new Float64Array(count);
+    for (let i = 0; i < n; i++) {
+        lineOf[i] = store.line[i];
+        timeOf[i] = store.time[i];
+    }
+    sessionStarts.forEach((start, k) => {
+        lineOf[n + k] = start.lineIndex;
+        timeOf[n + k] = start.eventTime;
+    });
+    for (let i = 0; i < count; i++) order[i] = i;
+    order.sort((a, b) => lineOf[a] - lineOf[b]);
+    const anchorLine = Float64Array.from(order, i => lineOf[i]);
+    const anchorTime = Float64Array.from(order, i => timeOf[i]);
+    const idleGap = LOGIC_CONSTANTS.IDLE_GAP * 1000;
+
+    const timeAtLine = (line) => {
+        let lo = 0, hi = count;
+        while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (anchorLine[mid] <= line) lo = mid + 1; else hi = mid;
+        }
+        const next = lo, prev = lo - 1;
+        if (prev < 0) return next < count ? anchorTime[next] : NaN;
+        if (next >= count) return anchorTime[prev];
+        const t0 = anchorTime[prev], t1 = anchorTime[next];
+        if (t1 - t0 >= idleGap || t1 < t0) return Math.max(t0, t1);
+        const l0 = anchorLine[prev], l1 = anchorLine[next];
+        return l1 > l0 ? t0 + (t1 - t0) * (line - l0) / (l1 - l0) : t0;
+    };
+    // Lines that carry a klippy eventtime (monotonic seconds) are exact
+    const timeAtEventtime = (line, eventtime) => {
+        let base = NaN;
+        for (const start of sessionStarts) {
+            if (start.lineIndex <= line) base = start.baseTimestamp;
+        }
+        return base === base ? (base + eventtime) * 1000 : timeAtLine(line);
+    };
+    return { timeAtLine, timeAtEventtime };
+}
+
+/**
+ * Step series (values that hold until changed) from { time, line, value }
+ * points; consecutive repeats are dropped.
+ */
+function buildStepSeries(pointsByKey) {
+    const series = {};
+    for (const [key, points] of Object.entries(pointsByKey)) {
+        points.sort((a, b) => a.time - b.time || a.line - b.line);
+        const kept = [];
+        for (const point of points) {
+            const last = kept[kept.length - 1];
+            if (last && (last.value === point.value || (last.value !== last.value && point.value !== point.value))) continue;
+            kept.push(point);
+        }
+        if (!kept.some(point => point.value === point.value)) continue;
+        series[key] = {
+            kind: 'step',
+            time: Float64Array.from(kept, point => point.time),
+            y: Float64Array.from(kept, point => point.value),
+            line: Int32Array.from(kept, point => point.line)
+        };
+    }
+    return series;
+}
+
+/**
+ * Toolhead limits and pressure advance as step series. Every printer start
+ * resets them to the config values (unknown ones become gaps), then logged
+ * SET_VELOCITY_LIMIT / SET_PRESSURE_ADVANCE changes follow.
+ */
+function buildSettingSeries(found, clock, sessionStarts) {
+    const limitKeys = new Set(['max_velocity', 'max_accel', 'square_corner_velocity', 'minimum_cruise_ratio']);
+    for (const entry of found.limits) Object.keys(entry.values).forEach(key => limitKeys.add(key));
+    const points = {};
+    const add = (key, time, line, value) => (points[key] = points[key] || []).push({ time, line, value });
+
+    // Extruders: any logged PA, plus config extruders with a non-default PA
+    const paNames = new Set(found.pressureAdvance.map(entry => entry.name));
+    const extruderSections = (sections) => Object.keys(sections)
+        .filter(name => /^extruder\d*$/.test(name) || name.startsWith('extruder_stepper '))
+        .map(name => [name.split(' ').pop(), sections[name]]);
+    for (const dump of found.configs) {
+        for (const [name, section] of extruderSections(dump.sections)) {
+            if (parseFloat(section.pressure_advance) > 0) paNames.add(name);
+        }
+    }
+
+    sessionStarts.forEach((start, k) => {
+        const nextLine = k + 1 < sessionStarts.length ? sessionStarts[k + 1].lineIndex : Infinity;
+        const dump = found.configs.find(c => c.line >= start.lineIndex && c.line < nextLine) ||
+            [...found.configs].reverse().find(c => c.line < start.lineIndex);
+        const sections = dump ? dump.sections : {};
+        const line = dump ? dump.line : start.lineIndex;
+        const printer = sections.printer || {};
+        for (const key of limitKeys) add(`toolhead:${key}`, start.eventTime, line, parseFloat(printer[key]));
+        const extruders = Object.fromEntries(extruderSections(sections));
+        for (const name of paNames) {
+            const section = extruders[name];
+            add(`${name}:pressure_advance`, start.eventTime, line, section ? parseFloat(section.pressure_advance ?? '0') : NaN);
+            add(`${name}:pressure_advance_smooth_time`, start.eventTime, line, section ? parseFloat(section.pressure_advance_smooth_time ?? '0.040') : NaN);
+        }
+    });
+
+    for (const entry of found.limits) {
+        const time = clock.timeAtLine(entry.line);
+        for (const [key, value] of Object.entries(entry.values)) add(`toolhead:${key}`, time, entry.line, value);
+    }
+    for (const entry of found.pressureAdvance) {
+        const time = clock.timeAtLine(entry.line);
+        for (const [key, value] of Object.entries(entry.values)) add(`${entry.name}:${key}`, time, entry.line, value);
+    }
+    return buildStepSeries(points);
+}
+
+/**
+ * Heater target/in-range messages and clock resyncs as point series.
+ */
+function buildPointSeries(found, clock, mcus) {
+    const points = {};
+    const add = (key, time, line, value, text) => (points[key] = points[key] || []).push({ time, line, value, text });
+
+    for (const entry of found.heater) {
+        add(`${entry.heater}:${entry.kind}`, clock.timeAtLine(entry.line), entry.line, entry.value);
+    }
+    // The resync message doesn't name the MCU; match it by clock frequency
+    const clocks = mcus.filter(mcu => mcu.clockFreq);
+    for (const entry of found.clockResets) {
+        const mcu = clocks.reduce((best, candidate) =>
+            !best || Math.abs(candidate.clockFreq - entry.freq) < Math.abs(best.clockFreq - entry.freq) ? candidate : best, null);
+        const name = mcu ? mcu.name : 'mcu';
+        add(`${name}:clock_reset`, clock.timeAtEventtime(entry.line, entry.eventtime), entry.line,
+            entry.diff / entry.freq * 1e6, `stddev ${entry.stddev}`);
+    }
+
+    const series = {};
+    for (const [key, list] of Object.entries(points)) {
+        list.sort((a, b) => a.time - b.time);
+        series[key] = {
+            kind: 'point',
+            time: Float64Array.from(list, point => point.time),
+            y: Float64Array.from(list, point => point.value),
+            line: Int32Array.from(list, point => point.line),
+            text: list.some(point => point.text) ? list.map(point => point.text || '') : null
+        };
+    }
+    return series;
+}
+
+/**
+ * Group virtual_sdcard messages into print jobs. "Exiting SD card print" is
+ * also logged on pause, and a resume logs "Starting" at a non-zero position.
+ */
+function buildPrints(found, clock, sessionStarts, shutdownEvents, lastTime) {
+    const stream = [
+        ...found.sdcard,
+        ...sessionStarts.map(start => ({ line: start.lineIndex, kind: 'restart', time: start.eventTime })),
+        ...shutdownEvents.map(shutdown => ({ line: shutdown.lineIndex, kind: 'shutdown' }))
+    ].sort((a, b) => a.line - b.line);
+
+    const prints = [];
+    let current = null;
+    const close = (outcome, end, endLine) => {
+        Object.assign(current, { outcome, end, endLine });
+        delete current.pendingExit;
+        prints.push(current);
+        current = null;
+    };
+    const closeOpen = (fallbackTime, fallbackLine) => {
+        const exit = current.pendingExit;
+        if (exit) close(current.shutdown ? 'shutdown' : 'cancelled', exit.time, exit.line);
+        else close(current.shutdown ? 'shutdown' : 'interrupted', fallbackTime, fallbackLine);
+    };
+
+    for (const event of stream) {
+        const time = event.time ?? clock.timeAtLine(event.line);
+        if (event.kind === 'restart') {
+            if (current) closeOpen(time, event.line);
+        } else if (event.kind === 'shutdown') {
+            if (current) current.shutdown = true;
+        } else if (event.kind === 'start') {
+            if (current && event.position > 0 && current.pendingExit) {
+                current.pauses.push([current.pendingExit.time, time]);
+                current.pendingExit = null;
+                continue;
+            }
+            if (current) closeOpen(time, event.line);
+            current = { start: time, startLine: event.line, pauses: [], finished: false, shutdown: false, resumed: event.position > 0 };
+        } else if (event.kind === 'finish') {
+            if (current) current.finished = true;
+        } else if (event.kind === 'exit' && current) {
+            current.pendingExit = { time, line: event.line, position: event.position };
+            current.position = event.position;
+            if (current.finished) close('finished', time, event.line);
+        }
+    }
+    if (current) {
+        if (current.pendingExit) closeOpen();
+        else close('in progress', lastTime, -1);
+    }
+    prints.forEach((print, k) => {
+        print.id = k + 1;
+        delete print.finished;
+        delete print.shutdown;
+    });
+    return prints;
+}
+
+/**
+ * Software/MCU versions and config dump locations for the Log Info tab.
+ */
+function buildLogInfo(found, sessionStarts) {
+    const hostVersion = found.software.version || null;
+    const versionPattern = /^v\d+\.\d+\.\d+(-\d+-g[0-9a-f]+)?(-dirty)?$/;
+    const mcus = Object.values(found.mcus).map(mcu => {
+        // Loaded MCU ... (Kalico v2026.08.00-14-g95698ac7 / gcc ...): take the version token
+        const token = (mcu.version || '').split(' ').find(part => versionPattern.test(part)) || null;
+        return {
+            ...mcu,
+            versionToken: token,
+            versionMismatch: !!(token && hostVersion && versionPattern.test(hostVersion) && token !== hostVersion)
+        };
+    });
+    const configs = found.configs.map(dump => {
+        let session = null;
+        sessionStarts.forEach((start, k) => { if (start.lineIndex <= dump.line) session = k; });
+        return { line: dump.line, endLine: dump.endLine, session };
+    });
+    return { software: found.software, mcus, configs };
+}
+
 function parseKlipperLog(logContent) {
     const lines = logContent.split('\n');
     const result = {
@@ -333,17 +694,21 @@ function parseKlipperLog(logContent) {
         line: null,
         metrics: {},
         labels: {},
+        series: {},
         idlePeriods: [],
+        prints: [],
         sessions: [],
         events: [],
         devices: newDeviceSets(),
+        info: null,
         meta: { app: null, version: null, tzOffset: null, timeApproximate: false, maxBuffer: null, maxBufferSource: null, hasStats: false },
     };
     const meta = result.meta;
 
-    // Pass 1: session markers, shutdowns and version info
+    // Pass 1: session markers, shutdowns and other interesting lines
     const markers = [];
     const shutdownEvents = [];
+    const found = newLineEvents();
     let awaitingStats = [];
     let statsCount = 0;
     for (let index = 0, len = lines.length; index < len; index++) {
@@ -382,23 +747,18 @@ function parseKlipperLog(logContent) {
             continue;
         }
 
-        if (line.startsWith('App Name: ')) {
-            meta.app = line.slice(10).trim();
-            continue;
-        }
-
-        if (line.startsWith('Git version: ')) {
-            meta.version = line.slice(13).trim().replace(/^'|'$/g, '');
-            continue;
-        }
-
         if (index > 0 && line.includes('Once the underlying issue is corrected, use the')) {
             const reason = lines[index - 1].trim();
             if (reason && !reason.includes("FIRMWARE_RESTART")) {
                 shutdownEvents.push({ lineIndex: index, reason });
             }
+            continue;
         }
+
+        index = scanEventLine(lines, index, found);
     }
+    meta.app = found.software.app || null;
+    meta.version = found.software.version || null;
 
     // asctime strings are printer local time. "Start printer at" carries both
     // the local time and the unix time, which gives the printer's UTC offset.
@@ -457,7 +817,7 @@ function parseKlipperLog(logContent) {
             endLine: sessionEndLine,
             baseTimestamp: startEvent.baseTimestamp,
             startTime: startEvent.eventTime,
-            events: [{ time: startEvent.eventTime, text: startEvent.eventText }]
+            events: [{ time: startEvent.eventTime, type: 'start', line: startEvent.lineIndex, text: startEvent.eventText }]
         });
 
         const lastTime = parseSessionStats(store, lines, session, result.sessions.length);
@@ -465,7 +825,7 @@ function parseKlipperLog(logContent) {
         if (firstShutdown) {
             session.shutdownReason = firstShutdown.reason;
             session.endTime = lastTime ?? session.startTime;
-            session.events.push({ time: session.endTime, text: `Shutdown:<br>${firstShutdown.reason}` });
+            session.events.push({ time: session.endTime, type: 'shutdown', line: firstShutdown.lineIndex, text: `Shutdown:<br>${firstShutdown.reason}` });
         } else {
             session.endTime = lastTime ?? (nextStartEvent ? nextStartEvent.eventTime : null);
         }
@@ -478,7 +838,7 @@ function parseKlipperLog(logContent) {
                 id: i + 0.5, type: 'implicit',
                 startLine: firstShutdown.lineIndex, endLine: nextStartEvent ? nextStartEvent.lineIndex : lines.length,
                 baseTimestamp: session.baseTimestamp, startTime: session.endTime, endTime: null,
-                events: [{ time: session.endTime, text: `Implicit Session Start<br>(Post-Shutdown)` }]
+                events: [{ time: session.endTime, type: 'implicit', line: firstShutdown.lineIndex, text: `Implicit Session Start<br>(Post-Shutdown)` }]
             });
             const firstSample = store.n;
             const lastImplicitTime = parseSessionStats(store, lines, implicitSession, result.sessions.length);
@@ -522,6 +882,22 @@ function parseKlipperLog(logContent) {
     computeDerivedMetrics(store, n, result);
     result.idlePeriods = findIdlePeriods(store.time, n);
 
+    // Everything else logged between the Stats lines
+    const clock = createLineClock(store, n, sessionStarts);
+    result.info = buildLogInfo(found, sessionStarts);
+    result.series = {
+        ...buildSettingSeries(found, clock, sessionStarts),
+        ...buildPointSeries(found, clock, result.info.mcus)
+    };
+    const lastTime = n ? store.time[n - 1] : sessionStarts[sessionStarts.length - 1].eventTime;
+    result.prints = buildPrints(found, clock, sessionStarts, shutdownEvents, lastTime);
+    const mcuEvents = found.mcu.map(entry => ({
+        time: entry.eventtime !== undefined ? clock.timeAtEventtime(entry.line, entry.eventtime) : clock.timeAtLine(entry.line),
+        type: 'mcu',
+        line: entry.line,
+        text: entry.text
+    }));
+
     // Trim to the samples actually used (lines without sysload are skipped)
     const trim = (arr) => arr.length === n ? arr : arr.slice(0, n);
     result.time = trim(store.time);
@@ -549,7 +925,7 @@ function parseKlipperLog(logContent) {
         }
     }
 
-    result.events = result.sessions.flatMap(s => s.events).sort((a, b) => a.time - b.time);
+    result.events = [...result.sessions.flatMap(s => s.events), ...mcuEvents].sort((a, b) => a.time - b.time);
 
     for (const key in result.devices) {
         result.devices[key] = Array.from(result.devices[key]);
@@ -563,11 +939,14 @@ function parseKlipperLog(logContent) {
  * ArrayBuffers of a parse result, for a zero-copy postMessage transfer.
  */
 function getTransferables(result) {
-    return [result.time.buffer, result.line.buffer, ...Object.values(result.metrics).map(col => col.buffer)];
+    const seriesBuffers = Object.values(result.series).flatMap(s => [s.time.buffer, s.y.buffer, s.line.buffer]);
+    return [result.time.buffer, result.line.buffer, ...Object.values(result.metrics).map(col => col.buffer), ...seriesBuffers];
 }
 
 // Functions the web worker needs; App.js injects their source into the worker
 const PARSER_FUNCTIONS = [
     parseAsctime, newDeviceSets, createStore, getColumn, resolveKey, registerDevice, parseStatsLine,
-    parseSessionStats, sortStore, detectMaxBuffer, findPrintResets, computeDerivedMetrics, findIdlePeriods, parseKlipperLog, getTransferables
+    parseSessionStats, sortStore, detectMaxBuffer, findPrintResets, computeDerivedMetrics, findIdlePeriods,
+    newLineEvents, parseConfigDump, scanEventLine, createLineClock, buildStepSeries, buildSettingSeries,
+    buildPointSeries, buildPrints, buildLogInfo, parseKlipperLog, getTransferables
 ];

@@ -36,9 +36,9 @@ function createWorkerBlobURL() {
 
                 case 'fetch_lines':
                     try {
-                        const { line, context } = data;
-                        const start = Math.max(0, line - context);
-                        const end = Math.min(logLines.length, line + context + 1);
+                        const { line, context, end: rangeEnd } = data;
+                        const start = rangeEnd !== undefined ? line : Math.max(0, line - context);
+                        const end = Math.min(logLines.length, rangeEnd !== undefined ? Math.min(rangeEnd + 1, line + 5000) : line + context + 1);
                         const slice = logLines.slice(start, end);
 
                         self.postMessage({
@@ -130,7 +130,7 @@ function parsePlotlyDate(value) {
     return Date.parse(s);
 }
 
-function lowerBound(arr, value, lo, hi) {
+function lowerBound(arr, value, lo = 0, hi = arr.length) {
     while (lo < hi) {
         const mid = (lo + hi) >> 1;
         if (arr[mid] < value) lo = mid + 1; else hi = mid;
@@ -138,16 +138,28 @@ function lowerBound(arr, value, lo, hi) {
     return lo;
 }
 
+function upperBound(arr, value, lo = 0, hi = arr.length) {
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (arr[mid] <= value) lo = mid + 1; else hi = mid;
+    }
+    return lo;
+}
+
 /**
  * Reduce samples [i0, i1) to at most a min and a max per time bucket, which
- * keeps spikes visible. NaN samples are skipped and a NaN point is inserted
- * wherever consecutive samples are at least maxGapMs apart, so lines break
- * across idle periods.
+ * keeps spikes visible. A NaN point is inserted wherever consecutive samples
+ * are at least maxGapMs apart, so lines break across idle periods. NaN
+ * samples are skipped, or with keepGaps kept as breaks (step series use NaN
+ * for "unknown").
  */
-function downsample(time, y, lines, i0, i1, bucketMs, maxGapMs) {
+function downsample(time, y, lines, i0, i1, bucketMs, maxGapMs, keepGaps = false) {
     const xs = [], ys = [], ls = [];
     let bucket = NaN, minI = -1, maxI = -1, lastTime = NaN;
     const push = (i) => { xs.push(time[i]); ys.push(y[i]); ls.push(lines[i]); };
+    const pushGap = (t) => {
+        if (ys.length && ys[ys.length - 1] === ys[ys.length - 1]) { xs.push(t); ys.push(NaN); ls.push(-1); }
+    };
     const flush = () => {
         if (minI < 0) return;
         const first = Math.min(minI, maxI), second = Math.max(minI, maxI);
@@ -157,11 +169,17 @@ function downsample(time, y, lines, i0, i1, bucketMs, maxGapMs) {
     };
     for (let i = i0; i < i1; i++) {
         const v = y[i];
-        if (v !== v) continue;
         const t = time[i];
+        if (v !== v) {
+            if (keepGaps) {
+                flush();
+                pushGap(t);
+            }
+            continue;
+        }
         if (t - lastTime >= maxGapMs) {
             flush();
-            xs.push((lastTime + t) / 2); ys.push(NaN); ls.push(-1);
+            pushGap((lastTime + t) / 2);
         }
         const b = Math.floor(t / bucketMs);
         if (b !== bucket) {
@@ -182,19 +200,40 @@ function downsample(time, y, lines, i0, i1, bucketMs, maxGapMs) {
 
 /**
  * Build Plotly traces for the visible window (plus half a window either side
- * so panning doesn't expose empty edges).
+ * so panning doesn't expose empty edges). Series without their own `time` are
+ * Stats columns aligned to data.time; step and point series carry their own.
  */
-function buildTraces(series, data, bounds, range, widthPx) {
-    const { time, line } = data;
+function buildTraces(series, data, view, range, widthPx) {
     const [lo, hi] = range;
     const margin = (hi - lo) / 2;
-    const i0 = Math.max(bounds[0], lowerBound(time, lo - margin, bounds[0], bounds[1]) - 1);
-    const i1 = Math.min(bounds[1], lowerBound(time, hi + margin, bounds[0], bounds[1]) + 1);
+    const [start, end] = view.timeRange;
     const bucketMs = Math.max(1, (hi - lo) / Math.max(200, widthPx));
-    const maxGapMs = LOGIC_CONSTANTS.IDLE_GAP * 1000;
-    return series.map(({ y, ...trace }) => {
-        const d = downsample(time, y, line, i0, i1, bucketMs, maxGapMs);
-        return { type: 'scatter', mode: 'lines', ...trace, x: d.x, y: d.y, customdata: d.lines };
+    const idleGapMs = LOGIC_CONSTANTS.IDLE_GAP * 1000;
+    const { bounds } = view;
+    const s0 = Math.max(bounds[0], lowerBound(data.time, lo - margin, bounds[0], bounds[1]) - 1);
+    const s1 = Math.min(bounds[1], lowerBound(data.time, hi + margin, bounds[0], bounds[1]) + 1);
+
+    // `lines` are log line numbers; `trace.line` is Plotly's line style
+    return series.map(({ y, time, lines, kind, text, ...trace }) => {
+        if (!time) {
+            const d = downsample(data.time, y, data.line, s0, s1, bucketMs, idleGapMs);
+            return { type: 'scatter', mode: 'lines', ...trace, x: d.x, y: d.y, customdata: d.lines };
+        }
+        const last = upperBound(time, Math.min(end, hi + margin));
+        if (kind === 'point') {
+            const i0 = lowerBound(time, Math.max(start, lo - margin));
+            const pick = (arr) => arr && Array.from(arr.slice(i0, last));
+            return { type: 'scatter', mode: 'markers', ...trace, x: pick(time), y: pick(y), text: pick(text), customdata: pick(lines) };
+        }
+        // Step: include the value in effect at the window start and hold the last value to the window end
+        const i0 = Math.max(0, lowerBound(time, lo - margin) - 1);
+        const d = downsample(time, y, lines, i0, last, bucketMs, Infinity, true);
+        const holdUntil = Math.min(end, hi + margin);
+        const lastY = d.y[d.y.length - 1];
+        if (d.x.length && lastY === lastY && d.x[d.x.length - 1] < holdUntil) {
+            d.x.push(holdUntil); d.y.push(lastY); d.lines.push(d.lines[d.lines.length - 1]);
+        }
+        return { type: 'scatter', mode: 'lines', ...trace, line: { shape: 'hv', ...trace.line }, x: d.x, y: d.y, customdata: d.lines };
     });
 }
 
@@ -202,7 +241,7 @@ function buildTraces(series, data, bounds, range, widthPx) {
  * Plotly chart component. Only draws while near the viewport, and draws the
  * visible time window downsampled to the chart's pixel width.
  */
-const PlotlyChart = React.memo(({ chart, theme, markers, data, bounds, range, syncZoom, onRangeChange, onPointClick }) => {
+const PlotlyChart = React.memo(({ chart, theme, markers, data, view, range, syncZoom, onRangeChange, onPointClick }) => {
     const chartRef = useRef(null);
     const [visible, setVisible] = useState(false);
     const [localRange, setLocalRange] = useState(null);
@@ -222,7 +261,7 @@ const PlotlyChart = React.memo(({ chart, theme, markers, data, bounds, range, sy
         return () => Plotly.purge(plotDiv);
     }, []);
 
-    useEffect(() => setLocalRange(null), [bounds, syncZoom]);
+    useEffect(() => setLocalRange(null), [view, syncZoom]);
 
     const layout = useMemo(() => {
         const templateLayout = { ...chart.layout };
@@ -238,13 +277,13 @@ const PlotlyChart = React.memo(({ chart, theme, markers, data, bounds, range, sy
     useEffect(() => {
         if (!visible || !range) return;
         const plotDiv = chartRef.current;
-        const view = localRange || range;
-        const traces = buildTraces(chart.series, data, bounds, view, plotDiv.clientWidth);
+        const viewRange = localRange || range;
+        const traces = buildTraces(chart.series, data, view, viewRange, plotDiv.clientWidth);
         // Plotly writes GUI changes (zoom, pan) back into the layout it's given, so it gets its own copy
         const plotLayout = structuredClone(layout);
         // Keep legend toggles and y zoom across redraws, but always apply our x range
         plotLayout.uirevision = `${chart.key}:${uiRevision}`;
-        Object.assign(plotLayout.xaxis, { range: [...view], autorange: false, uirevision: drawCount.current++ });
+        Object.assign(plotLayout.xaxis, { range: [...viewRange], autorange: false, uirevision: drawCount.current++ });
         Plotly.react(plotDiv, traces, plotLayout, PLOT_CONFIG);
 
         if (plotDiv._klvListeners) return;
@@ -274,88 +313,120 @@ const PlotlyChart = React.memo(({ chart, theme, markers, data, bounds, range, sy
                 handlers.current.onPointClick(lineNum);
             }
         });
-    }, [visible, chart, layout, data, bounds, range, localRange, uiRevision]);
+    }, [visible, chart, layout, data, view, range, localRange, uiRevision]);
 
     return <div ref={chartRef} className="plotly-chart-container"></div>;
 });
 
+const PRINT_OUTCOMES = {
+    finished: { icon: '✓', label: 'finished' },
+    cancelled: { icon: '✗', label: 'cancelled' },
+    shutdown: { icon: '⚠', label: 'ended by shutdown' },
+    interrupted: { icon: '⚠', label: 'interrupted by restart' },
+    'in progress': { icon: '…', label: 'still running at end of log' }
+};
+
+function formatDuration(ms) {
+    const minutes = Math.round(ms / 60000);
+    if (minutes < 60) return `${minutes} min`;
+    return `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, '0')} min`;
+}
+
+function formatTime(ms) {
+    return ms === null || ms === undefined || ms !== ms ? '—' : new Date(ms).toLocaleString();
+}
+
 /**
- * Annotations for shutdowns etc
+ * Background shading (idle gaps, prints) and event lines for every chart.
  */
-function createEventMarkers(events, theme, idlePeriods) {
+function createEventMarkers(view, theme, { showIdle, showPrints }) {
     const shapes = [], annotations = [];
-    const idleColor = theme === 'dark' ? 'rgba(255, 255, 255, 0.07)' : 'rgba(0, 0, 0, 0.06)';
-    for (const [start, end] of idlePeriods) {
-        shapes.push({
-            type: 'rect', layer: 'below', x0: start, x1: end,
-            y0: 0, y1: 1, yref: 'paper',
-            fillcolor: idleColor, line: { width: 0 }
-        });
+    const dark = theme === 'dark';
+
+    if (showIdle) {
+        const idleColor = dark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(0, 0, 0, 0.06)';
+        for (const [start, end] of view.idlePeriods) {
+            shapes.push({ type: 'rect', layer: 'below', x0: start, x1: end, y0: 0, y1: 1, yref: 'paper', fillcolor: idleColor, line: { width: 0 } });
+        }
     }
-    const shutdownColor = theme === 'dark' ? '#ef5350' : '#c62828';
-    const startColor = '#4caf50';
-    const implicitColor = '#ff9800';
 
-    const sortedEvents = [...events].sort((a, b) => a.time - b.time);
-
-    let index = 0;
-    for (const event of sortedEvents) {
-        const lowerCaseText = event.text.toLowerCase();
-        if (lowerCaseText.startsWith('implicit')) {
-            const prevEvent = index > 0 ? sortedEvents[index - 1] : null;
-            if (prevEvent &&
-                prevEvent.text.toLowerCase().startsWith('shutdown') &&
-                prevEvent.time === event.time)
-            {
-                index++;
-                continue;
+    if (showPrints) {
+        const printColor = dark ? 'rgba(102, 187, 106, 0.13)' : 'rgba(76, 175, 80, 0.10)';
+        const labelColor = dark ? '#81c784' : '#2e7d32';
+        for (const print of view.prints) {
+            // Paused stretches are left unshaded
+            let segmentStart = print.start;
+            for (const [pauseStart, pauseEnd] of [...print.pauses, [print.end, print.end]]) {
+                if (pauseStart > segmentStart) {
+                    shapes.push({ type: 'rect', layer: 'below', x0: segmentStart, x1: pauseStart, y0: 0, y1: 1, yref: 'paper', fillcolor: printColor, line: { width: 0 } });
+                }
+                segmentStart = pauseEnd;
             }
+            const outcome = PRINT_OUTCOMES[print.outcome] || { icon: '', label: print.outcome };
+            annotations.push({
+                x: print.start, y: 0, yref: 'paper', xanchor: 'left', yanchor: 'bottom', showarrow: false,
+                text: `Print ${print.id} ${outcome.icon}`, font: { color: labelColor, size: 10 },
+                hovertext: `Print ${print.id}: ${formatDuration(print.end - print.start)}, ${outcome.label}` +
+                    (print.pauses.length ? `, paused ${print.pauses.length}×` : ''),
+                bgcolor: 'rgba(0,0,0,0)'
+            });
         }
+    }
 
-        let color, text, hoverText;
-        if (lowerCaseText.startsWith('shutdown')) {
-            color = shutdownColor;
-            text = 'Shutdown';
+    const colors = {
+        start: '#4caf50',
+        shutdown: dark ? '#ef5350' : '#c62828',
+        implicit: '#ff9800',
+        mcu: dark ? '#ce93d8' : '#8e24aa'
+    };
+    const sorted = [...view.events].sort((a, b) => a.time - b.time);
+    // MCU failures come in bursts (EOF, timeout, disconnect); draw one line per burst
+    const grouped = [];
+    for (const event of sorted) {
+        const previous = grouped[grouped.length - 1];
+        if (event.type === 'mcu' && previous && previous.type === 'mcu' && event.time - previous.time < 10000) {
+            previous.texts.push(event.text);
+            continue;
+        }
+        // The implicit session starts where the shutdown line already is
+        if (event.type === 'implicit' && previous && previous.type === 'shutdown' && previous.time === event.time) continue;
+        grouped.push({ ...event, texts: [event.text] });
+    }
+
+    for (const event of grouped) {
+        let label, hoverText;
+        if (event.type === 'shutdown') {
+            label = 'Shutdown';
             hoverText = event.text.replace(/Shutdown:<br>/i, '');
-        } else if (lowerCaseText.startsWith('implicit')) {
-            color = implicitColor;
-            text = 'Implicit Start';
+        } else if (event.type === 'implicit') {
+            label = 'Implicit Start';
             hoverText = 'Session started after a shutdown.';
+        } else if (event.type === 'mcu') {
+            label = 'MCU';
+            hoverText = event.texts.join('<br>');
         } else {
-            color = startColor;
-            text = 'Start/Restart';
-            hoverText = event.text.replace(/<br>/g, '\n');
+            label = 'Start/Restart';
+            hoverText = event.text;
         }
-
-        const x = event.time;
-        shapes.push({
-            type: 'line', x0: x, x1: x,
-            y0: 0, y1: 1, yref: 'paper',
-            line: { color, width: 1.5, dash: 'dot' }
-        });
-
+        const color = colors[event.type] || colors.start;
+        shapes.push({ type: 'line', x0: event.time, x1: event.time, y0: 0, y1: 1, yref: 'paper', line: { color, width: 1.5, dash: 'dot' } });
         annotations.push({
-            x,
-            y: 1,
-            yref: 'paper',
-            yanchor: 'top',
-            xanchor: 'center',
-            showarrow: false,
-            text: text,
-            font: { color, size: 10 },
-            hovertext: hoverText,
-            bgcolor: 'rgba(0,0,0,0)',
+            x: event.time, y: 1, yref: 'paper', yanchor: 'top', xanchor: 'center', showarrow: false,
+            // MCU failures sit next to the shutdown they cause; keep their label on a second row
+            yshift: event.type === 'mcu' ? -14 : 0,
+            text: label, font: { color, size: 10 }, hovertext: hoverText, bgcolor: 'rgba(0,0,0,0)'
         });
-        index++;
     }
     return { shapes, annotations };
 };
 
 /**
- * Individual Chart definitions. `series` returns trace specs whose `y` is a
- * full resolution column aligned to logData.time.
+ * Individual Chart definitions. `series(metrics, labels, series)` returns
+ * trace specs: Stats columns as `y` aligned to logData.time, or step/point
+ * series (own time axis) spread in via fromSeries().
  */
 const scaleColumn = (col, factor) => col && col.map(v => v * factor);
+const fromSeries = (s) => s ? { y: s.y, time: s.time, lines: s.line, kind: s.kind, text: s.text } : { y: null };
 
 const CHART_TEMPLATES = {
     SYSTEM_LOAD: {
@@ -388,10 +459,42 @@ const CHART_TEMPLATES = {
             yaxis: { title: 'Temperature', tickformat: ',.2r', automargin: true },
             yaxis2: { title: 'PWM', overlaying: 'y', side: 'right', range: [0, 1], autorange: false, showgrid: false, tickformat: ',.0%', automargin: true }
         },
-        series: (metrics) => [
+        series: (metrics, labels, series) => [
             { y: metrics[`${heater}:temp`], name: `${heater} Temp`, yaxis: 'y1', line: { color: 'orange' } },
             { y: metrics[`${heater}:target`], name: `${heater} Target`, yaxis: 'y1', line: { color: 'blue' } },
-            { y: metrics[`${heater}:pwm`], name: `${heater} PWM`, yaxis: 'y2', line: { color: 'darkgray', width: 0.8, dash: 'dash' } }
+            { y: metrics[`${heater}:pwm`], name: `${heater} PWM`, yaxis: 'y2', line: { color: 'darkgray', width: 0.8, dash: 'dash' } },
+            { ...fromSeries(series[`${heater}:target_set`]), name: 'New target', yaxis: 'y1', marker: { symbol: 'triangle-up', size: 9, color: 'blue' } },
+            { ...fromSeries(series[`${heater}:in_range`]), name: 'Target reached', yaxis: 'y1', marker: { symbol: 'circle-open', size: 9, color: 'green', line: { width: 2 } } }
+        ]
+    }),
+    TOOLHEAD_LIMITS: {
+        title: 'Toolhead limits',
+        layout: {
+            yaxis: { title: 'Acceleration (mm/s²)', rangemode: 'tozero', automargin: true },
+            yaxis2: { title: 'Velocity (mm/s)', overlaying: 'y', side: 'right', rangemode: 'tozero', showgrid: false, automargin: true }
+        },
+        series: (metrics, labels, series) => Object.keys(series)
+            .filter(key => key.startsWith('toolhead:') && (key.includes('accel') || key.includes('velocity')))
+            .map(key => {
+                const name = key.slice(9);
+                return {
+                    ...fromSeries(series[key]),
+                    name,
+                    yaxis: name.includes('accel') ? 'y1' : 'y2',
+                    // Show the main limits; the rest are a legend click away
+                    visible: name === 'max_accel' || name === 'max_velocity' ? true : 'legendonly'
+                };
+            })
+    },
+    PRESSURE_ADVANCE: (extruder) => ({
+        title: `Pressure advance: ${extruder}`,
+        layout: {
+            yaxis: { title: 'Pressure advance (s)', rangemode: 'tozero', automargin: true },
+            yaxis2: { title: 'Smooth time (s)', overlaying: 'y', side: 'right', rangemode: 'tozero', showgrid: false, automargin: true }
+        },
+        series: (metrics, labels, series) => [
+            { ...fromSeries(series[`${extruder}:pressure_advance`]), name: 'Pressure advance', yaxis: 'y1', line: { color: 'orange' } },
+            { ...fromSeries(series[`${extruder}:pressure_advance_smooth_time`]), name: 'Smooth time', yaxis: 'y2', line: { color: 'gray', dash: 'dash' } }
         ]
     }),
     TEMP_SENSOR: (sensor) => ({
@@ -403,18 +506,31 @@ const CHART_TEMPLATES = {
     }),
     FREQUENCIES: {
         title: 'MCU frequencies',
-        layout: { yaxis: { title: 'Microsecond deviation', tickformat: ',.2r', automargin: true } },
-        series: (metrics, labels) => Object.keys(metrics)
-            .filter(k => k.endsWith('_deviation'))
-            .map(key => ({ y: metrics[key], name: labels[key] || key, mode: 'markers' }))
+        layout: {
+            yaxis: { title: 'Microsecond deviation', tickformat: ',.2r', automargin: true },
+            yaxis2: { title: 'Clock resync offset (µs)', overlaying: 'y', side: 'right', showgrid: false, automargin: true }
+        },
+        series: (metrics, labels, series) => [
+            ...Object.keys(metrics)
+                .filter(k => k.endsWith('_deviation'))
+                .map(key => ({ y: metrics[key], name: labels[key] || key, mode: 'markers' })),
+            ...Object.keys(series)
+                .filter(k => k.endsWith(':clock_reset'))
+                .map(key => ({ ...fromSeries(series[key]), name: `${key.split(':')[0]} clock resync`, yaxis: 'y2', marker: { symbol: 'x', size: 9 } }))
+        ]
     },
     CAN_BUS: (can) => ({
         title: `CAN Bus State: ${can}`,
-        layout: { yaxis: { title: 'Error Count', rangemode: 'tozero', tickformat: ',.2r', automargin: true } },
+        layout: {
+            yaxis: { title: 'Error Count', rangemode: 'tozero', tickformat: ',.2r', automargin: true },
+            yaxis2: { title: 'Bus state', overlaying: 'y', side: 'right', showgrid: false, range: [-0.2, 3.2], autorange: false,
+                tickmode: 'array', tickvals: [0, 1, 2, 3], ticktext: ['active', 'warn', 'passive', 'off'], automargin: true }
+        },
         series: (metrics) => [
             { y: metrics[`${can}:rx_error`], name: 'RX Errors', line: { shape: 'hv' } },
             { y: metrics[`${can}:tx_error`], name: 'TX Errors', line: { shape: 'hv' } },
-            { y: metrics[`${can}:tx_retries`], name: 'TX Retries', line: { shape: 'hv' } }
+            { y: metrics[`${can}:tx_retries`], name: 'TX Retries', line: { shape: 'hv' } },
+            { y: metrics[`${can}:bus_state`], name: 'Bus state', yaxis: 'y2', line: { shape: 'hv', color: 'gray', dash: 'dot' } }
         ]
     }),
     ADVANCED_MCU: (mcu, metric) => ({
@@ -424,21 +540,37 @@ const CHART_TEMPLATES = {
     })
 };
 
-function hasData(col, bounds) {
-    for (let i = bounds[0]; i < bounds[1]; i++) {
-        if (col[i] === col[i]) return true;
+/**
+ * Whether a trace spec has anything to draw in the view.
+ */
+function specHasData(spec, view) {
+    if (!spec.y) return false;
+    if (!spec.time) {
+        for (let i = view.bounds[0]; i < view.bounds[1]; i++) {
+            if (spec.y[i] === spec.y[i]) return true;
+        }
+        return false;
     }
-    return false;
+    const [start, end] = view.timeRange;
+    const i0 = lowerBound(spec.time, start), i1 = upperBound(spec.time, end);
+    for (let i = i0; i < i1; i++) {
+        if (spec.y[i] === spec.y[i]) return true;
+    }
+    // A step value set before the view still applies inside it
+    return spec.kind === 'step' && i0 > 0 && spec.y[i0 - 1] === spec.y[i0 - 1];
 }
 
 function buildChartDefinitions(logData, view) {
-    const { metrics, labels } = logData;
-    const { devices, bounds } = view;
+    const { metrics, labels, series } = logData;
+    const { devices } = view;
     const templates = [];
+    const extruders = Object.keys(series).filter(k => k.endsWith(':pressure_advance')).map(k => k.split(':')[0]);
 
     templates.push(['sysload', CHART_TEMPLATES.SYSTEM_LOAD]);
     for (const mcu of devices.mcu) templates.push([`mcu-${mcu}`, CHART_TEMPLATES.MCU_PERFORMANCE(mcu)]);
     for (const heater of devices.heaters) templates.push([`heater-${heater}`, CHART_TEMPLATES.TEMPERATURE(heater)]);
+    templates.push(['toolhead-limits', CHART_TEMPLATES.TOOLHEAD_LIMITS]);
+    for (const extruder of extruders) templates.push([`pa-${extruder}`, CHART_TEMPLATES.PRESSURE_ADVANCE(extruder)]);
     for (const sensor of devices.temp_sensors) templates.push([`sensor-${sensor}`, CHART_TEMPLATES.TEMP_SENSOR(sensor)]);
     templates.push(['freq', CHART_TEMPLATES.FREQUENCIES]);
     for (const can of devices.can) templates.push([`can-${can}`, CHART_TEMPLATES.CAN_BUS(can)]);
@@ -449,47 +581,80 @@ function buildChartDefinitions(logData, view) {
 
     const definitions = [];
     for (const [key, template] of templates) {
-        const series = template.series(metrics, labels).filter(s => s.y && hasData(s.y, bounds));
-        if (series.length === 0) continue;
-        definitions.push({ key, title: template.title, layout: template.layout, series });
+        const chartSeries = template.series(metrics, labels, series).filter(spec => specHasData(spec, view));
+        // Marker-only charts (e.g. just heater events) aren't worth a chart
+        if (!chartSeries.some(spec => spec.kind !== 'point')) continue;
+        definitions.push({ key, title: template.title, layout: template.layout, series: chartSeries });
     }
     return definitions;
 }
 
 /**
- * Samples, events and devices of the selected session. Sessions are
- * contiguous ranges of the time-sorted columns.
+ * What the dashboard shows for a selection: 'all', a session id, or
+ * 'print:<id>'. Stats samples are the index range `bounds` of the
+ * time-sorted columns, everything else is filtered by `timeRange`.
  */
-function getSessionView(logData, selectedSession) {
-    const all = { bounds: [0, logData.time.length], events: logData.events, devices: logData.devices, idlePeriods: logData.idlePeriods };
-    if (selectedSession === 'all') return all;
-    const session = logData.sessions.find(s => String(s.id) === String(selectedSession));
-    if (!session || session.dataPointCount === 0) return all;
-    const start = logData.time[session.sampleStart], end = logData.time[session.sampleEnd - 1];
-    const idlePeriods = logData.idlePeriods
-        .filter(([idleStart, idleEnd]) => idleStart < end && idleEnd > start)
-        .map(([idleStart, idleEnd]) => [Math.max(idleStart, start), Math.min(idleEnd, end)]);
-    return { bounds: [session.sampleStart, session.sampleEnd], events: session.events, devices: session.devices, idlePeriods };
+function getView(logData, selection) {
+    const { time } = logData;
+    const n = time.length;
+    let bounds = [0, n], devices = logData.devices;
+    if (typeof selection === 'string' && selection.startsWith('print:')) {
+        const print = logData.prints.find(p => String(p.id) === selection.slice(6));
+        if (print) bounds = [lowerBound(time, print.start), upperBound(time, print.end)];
+    } else if (selection !== 'all') {
+        const session = logData.sessions.find(s => String(s.id) === String(selection));
+        if (session && session.dataPointCount > 0) {
+            bounds = [session.sampleStart, session.sampleEnd];
+            devices = session.devices;
+        }
+    }
+    if (bounds[1] <= bounds[0]) return { bounds, timeRange: null, devices, events: [], idlePeriods: [], prints: [] };
+
+    const timeRange = [time[bounds[0]], time[bounds[1] - 1]];
+    const [start, end] = timeRange;
+    const slack = 5 * 60 * 1000;
+    const clip = ([a, b]) => [Math.max(a, start), Math.min(b, end)];
+    return {
+        bounds,
+        timeRange,
+        devices,
+        events: logData.events.filter(e => e.time >= start - slack && e.time <= end + slack),
+        idlePeriods: logData.idlePeriods.filter(([a, b]) => a < end && b > start).map(clip),
+        prints: logData.prints.filter(p => p.start < end && p.end > start)
+    };
 }
 
 /**
  * Session Dropdown
  */
-const ControlsBar = ({ filename, sessions, selectedSession, onSessionChange, syncZoom, onSyncZoomToggle, showIdle, onShowIdleToggle, meta }) => {
+const ControlsBar = ({ filename, logData, selectedSession, onSessionChange, syncZoom, onSyncZoomToggle, showIdle, onShowIdleToggle, showPrints, onShowPrintsToggle }) => {
     if (!filename) return null;
-    const software = meta ? [meta.app, meta.version].filter(Boolean).join(' ') : '';
+    const { sessions, prints, meta, info } = logData;
+    const software = [meta.app, meta.version].filter(Boolean).join(' ');
+    const mismatched = info.mcus.filter(mcu => mcu.versionMismatch);
     return (
         <div className="file-session-container">
             <div className="session-selector">
-                <label htmlFor="session-select">Session:</label>
-                {sessions && sessions.length > 1 ? (
+                <label htmlFor="session-select">View:</label>
+                {sessions.length > 1 || prints.length > 0 ? (
                     <select id="session-select" value={selectedSession} onChange={e => onSessionChange(e.target.value)}>
                         <option value="all">All Sessions</option>
-                        {sessions.map(session => (
-                            <option key={session.id} value={session.id} disabled={session.dataPointCount === 0}>
-                                {session.name}
-                            </option>
-                        ))}
+                        <optgroup label="Sessions">
+                            {sessions.map(session => (
+                                <option key={session.id} value={session.id} disabled={session.dataPointCount === 0}>
+                                    {session.name}
+                                </option>
+                            ))}
+                        </optgroup>
+                        {prints.length > 0 && (
+                            <optgroup label="Prints">
+                                {prints.map(print => (
+                                    <option key={print.id} value={`print:${print.id}`}>
+                                        {`Print ${print.id}: ${formatTime(print.start)} (${formatDuration(print.end - print.start)}, ${print.outcome})`}
+                                    </option>
+                                ))}
+                            </optgroup>
+                        )}
                     </select>
                 ) : (
                     <span className="single-session-text">(Single session found)</span>
@@ -503,26 +668,33 @@ const ControlsBar = ({ filename, sessions, selectedSession, onSessionChange, syn
                 <label htmlFor="idle-checkbox">Shade Idle</label>
                 <input type="checkbox" id="idle-checkbox" checked={showIdle} onChange={onShowIdleToggle} />
             </div>
-            {meta && (
-                <div className="log-meta">
-                    {software && <span>{software}</span>}
-                    {meta.hasStats && (
-                        <span title={meta.maxBufferSource === 'inferred' ? 'Inferred from buffer_time while printing' : `Based on: ${meta.maxBufferSource}`}>
-                            Host buffer max: {meta.maxBuffer}s
-                        </span>
-                    )}
-                    {meta.tzOffset !== null && (
-                        <span title="Charts show times in your browser's timezone">
-                            Printer timezone: UTC{formatUtcOffset(meta.tzOffset)}
-                        </span>
-                    )}
-                    {meta.timeApproximate && (
-                        <span className="log-meta-warning" title="The log has no 'Start printer' line, so the log rollover time was read in your browser's timezone">
-                            ⚠ Times may be offset by your timezone difference to the printer
-                        </span>
-                    )}
-                </div>
-            )}
+            <div className="sync-zoom-toggle" title="Shade virtual_sdcard print jobs (pauses are left unshaded)">
+                <label htmlFor="prints-checkbox">Shade Prints</label>
+                <input type="checkbox" id="prints-checkbox" checked={showPrints} onChange={onShowPrintsToggle} />
+            </div>
+            <div className="log-meta">
+                {software && <span>{software}</span>}
+                {meta.hasStats && (
+                    <span title={meta.maxBufferSource === 'inferred' ? 'Inferred from buffer_time while printing' : `Based on: ${meta.maxBufferSource}`}>
+                        Host buffer max: {meta.maxBuffer}s
+                    </span>
+                )}
+                {meta.tzOffset !== null && (
+                    <span title="Charts show times in your browser's timezone">
+                        Printer timezone: UTC{formatUtcOffset(meta.tzOffset)}
+                    </span>
+                )}
+                {meta.timeApproximate && (
+                    <span className="log-meta-warning" title="The log has no 'Start printer' line, so the log rollover time was read in your browser's timezone">
+                        ⚠ Times may be offset by your timezone difference to the printer
+                    </span>
+                )}
+                {mismatched.length > 0 && (
+                    <span className="log-meta-warning" title={mismatched.map(mcu => `${mcu.name}: ${mcu.versionToken}`).join('\n') + `\nhost: ${meta.version}`}>
+                        ⚠ MCU firmware differs from host: {mismatched.map(mcu => mcu.name).join(', ')}
+                    </span>
+                )}
+            </div>
         </div>
     );
 };
@@ -537,33 +709,31 @@ function formatUtcOffset(tzOffset) {
 /**
  * Actual Chart Data Handling
  */
-const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange, syncZoom, onSyncZoomToggle, showIdle, onShowIdleToggle, onPointClick }) => {
+const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange, syncZoom, onSyncZoomToggle, showIdle, onShowIdleToggle, showPrints, onShowPrintsToggle, onPointClick }) => {
   const [xAxisRange, setXAxisRange] = useState(null);
 
   useEffect(() => {
       setXAxisRange(null);
   }, [logData, selectedSession]);
 
-  const view = useMemo(() => getSessionView(logData, selectedSession), [logData, selectedSession]);
+  const view = useMemo(() => getView(logData, selectedSession), [logData, selectedSession]);
   const data = useMemo(() => ({ time: logData.time, line: logData.line }), [logData]);
-  const markers = useMemo(() => createEventMarkers(view.events, theme, showIdle ? view.idlePeriods : []), [view, theme, showIdle]);
-  const charts = useMemo(() => buildChartDefinitions(logData, view), [logData, view]);
+  const markers = useMemo(() => createEventMarkers(view, theme, { showIdle, showPrints }), [view, theme, showIdle, showPrints]);
+  const charts = useMemo(() => view.timeRange ? buildChartDefinitions(logData, view) : [], [logData, view]);
 
   // Start bounded to the data (plus nearby event markers) rather than letting
   // Plotly autorange over every shape and annotation.
   const defaultRange = useMemo(() => {
-      const [start, end] = view.bounds;
-      if (end <= start) return null;
-      const min = logData.time[start], max = logData.time[end - 1];
-      const slack = 5 * 60 * 1000;
+      if (!view.timeRange) return null;
+      const [min, max] = view.timeRange;
       let lo = min, hi = max;
       for (const event of view.events) {
-          if (event.time < lo && event.time >= min - slack) lo = event.time;
-          if (event.time > hi && event.time <= max + slack) hi = event.time;
+          if (event.time < lo) lo = event.time;
+          if (event.time > hi) hi = event.time;
       }
       const pad = Math.max((hi - lo) * 0.01, 1000);
       return [lo - pad, hi + pad];
-  }, [logData, view]);
+  }, [view]);
 
   const handleRangeChange = useCallback((range) => setXAxisRange(range), []);
 
@@ -573,14 +743,15 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
     <div className="dashboard">
       <ControlsBar
         filename={filename}
-        sessions={logData.sessions}
+        logData={logData}
         selectedSession={selectedSession}
         onSessionChange={onSessionChange}
         syncZoom={syncZoom}
         onSyncZoomToggle={onSyncZoomToggle}
         showIdle={showIdle}
         onShowIdleToggle={onShowIdleToggle}
-        meta={logData.meta}
+        showPrints={showPrints}
+        onShowPrintsToggle={onShowPrintsToggle}
       />
       {!logData.meta.hasStats && (
           <div className="status-message">
@@ -588,13 +759,13 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
           </div>
       )}
       {charts.map((chart) => (
-          <div key={chart.key} className="plotly-wrapper">
+          <div key={chart.key} className="plotly-wrapper" data-chart={chart.key}>
               <PlotlyChart
                   chart={chart}
                   theme={theme}
                   markers={markers}
                   data={data}
-                  bounds={view.bounds}
+                  view={view}
                   range={range}
                   syncZoom={syncZoom}
                   onRangeChange={handleRangeChange}
@@ -604,6 +775,127 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
       ))}
     </div>
   );
+};
+
+/**
+ * Log Info tab: versions, MCUs, sessions, prints, events and config dumps.
+ */
+const LogInfo = ({ logData, onShowLines, onSelectView }) => {
+    const { info, meta, sessions, prints, events } = logData;
+    const software = info.software;
+    const LineLink = ({ line, end }) => line >= 0
+        ? <button className="link-button" onClick={() => onShowLines(line, end)}>line {line + 1}</button>
+        : '—';
+    const eventLabel = { start: 'Start', shutdown: 'Shutdown', implicit: 'Post-shutdown', mcu: 'MCU' };
+
+    return (
+        <div className="log-info">
+            <section>
+                <h3>Software</h3>
+                <table><tbody>
+                    {[['Application', software.app || 'Klipper'], ['Version', software.version], ['Branch', software.branch],
+                      ['Remote', [software.remote, software.url].filter(Boolean).join(' ')], ['Python', software.python], ['CPU', software.cpu],
+                      ['Printer timezone', meta.tzOffset !== null ? `UTC${formatUtcOffset(meta.tzOffset)}` : 'unknown'],
+                      ['Host buffer max', meta.hasStats ? `${meta.maxBuffer}s (${meta.maxBufferSource})` : null]]
+                        .filter(([, value]) => value)
+                        .map(([label, value]) => <tr key={label}><th>{label}</th><td>{value}</td></tr>)}
+                </tbody></table>
+            </section>
+
+            <section>
+                <h3>MCUs</h3>
+                <table>
+                    <thead><tr><th>Name</th><th>Chip</th><th>Clock</th><th>Firmware</th><th>Commands</th><th></th></tr></thead>
+                    <tbody>
+                        {info.mcus.map(mcu => (
+                            <tr key={mcu.name} className={mcu.versionMismatch ? 'warn' : ''}>
+                                <td>{mcu.name}</td>
+                                <td>{mcu.chip || '—'}</td>
+                                <td>{mcu.clockFreq ? `${mcu.clockFreq / 1e6} MHz` : '—'}</td>
+                                <td title={mcu.build}>{mcu.version || '—'}</td>
+                                <td>{mcu.commands ?? '—'}</td>
+                                <td>{mcu.versionMismatch ? `⚠ differs from host ${software.version}` : ''}</td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            </section>
+
+            <section>
+                <h3>Sessions</h3>
+                <table>
+                    <thead><tr><th>#</th><th>Start</th><th>End</th><th>Duration</th><th>Stats samples</th><th>Ended by</th><th>Log</th></tr></thead>
+                    <tbody>
+                        {sessions.map(session => (
+                            <tr key={session.id} className={session.shutdownReason ? 'warn' : ''}>
+                                <td>{session.id}{session.type === 'implicit' ? ' (post-shutdown)' : ''}</td>
+                                <td>{formatTime(session.startTime)}</td>
+                                <td>{formatTime(session.endTime)}</td>
+                                <td>{session.endTime ? formatDuration(session.endTime - session.startTime) : '—'}</td>
+                                <td>{session.dataPointCount}</td>
+                                <td>{session.shutdownReason ? `Shutdown: ${session.shutdownReason}` : ''}</td>
+                                <td><LineLink line={session.startLine} /></td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            </section>
+
+            <section>
+                <h3>Prints</h3>
+                {prints.length === 0 ? <p>No virtual_sdcard prints in this log.</p> : (
+                    <table>
+                        <thead><tr><th>#</th><th>Start</th><th>Duration</th><th>Outcome</th><th>Pauses</th><th>File position</th><th>Log</th><th></th></tr></thead>
+                        <tbody>
+                            {prints.map(print => (
+                                <tr key={print.id} className={print.outcome === 'shutdown' || print.outcome === 'interrupted' ? 'warn' : ''}>
+                                    <td>{print.id}</td>
+                                    <td>{formatTime(print.start)}</td>
+                                    <td>{formatDuration(print.end - print.start)}</td>
+                                    <td>{`${(PRINT_OUTCOMES[print.outcome] || {}).icon || ''} ${(PRINT_OUTCOMES[print.outcome] || {}).label || print.outcome}`}</td>
+                                    <td>{print.pauses.length || ''}</td>
+                                    <td>{print.position !== undefined ? print.position.toLocaleString() : '—'}</td>
+                                    <td><LineLink line={print.startLine} /></td>
+                                    <td><button className="link-button" onClick={() => onSelectView(`print:${print.id}`)}>show in dashboard</button></td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                )}
+            </section>
+
+            <section>
+                <h3>Events</h3>
+                <table>
+                    <thead><tr><th>Time</th><th>Type</th><th>Message</th><th>Log</th></tr></thead>
+                    <tbody>
+                        {events.map((event, k) => (
+                            <tr key={k} className={event.type === 'shutdown' || event.type === 'mcu' ? 'warn' : ''}>
+                                <td>{formatTime(event.time)}</td>
+                                <td>{eventLabel[event.type] || event.type}</td>
+                                <td>{event.text.replace(/<br>/g, ' ')}</td>
+                                <td><LineLink line={event.line} /></td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            </section>
+
+            <section>
+                <h3>Config dumps</h3>
+                {info.configs.length === 0 ? <p>No config dump in this log.</p> : (
+                    <ul>
+                        {info.configs.map(config => (
+                            <li key={config.line}>
+                                <LineLink line={config.line} end={config.endLine} />
+                                {` (${config.endLine - config.line} lines${config.session !== null ? `, session ${config.session}` : ', rollover header'})`}
+                            </li>
+                        ))}
+                    </ul>
+                )}
+            </section>
+        </div>
+    );
 };
 
 /**
@@ -708,7 +1000,7 @@ const App = () => {
     
     const getTabFromHash = () => {
         const hash = window.location.hash.replace('#', '');
-        if (hash === 'logExplorer') return 'logExplorer';
+        if (hash === 'logExplorer' || hash === 'logInfo') return hash;
         return 'dashboard';
     };
 
@@ -720,6 +1012,7 @@ const App = () => {
     const [selectedSession, setSelectedSession] = useState('all');
     const [syncZoom, setSyncZoom] = useState(true);
     const [showIdle, setShowIdle] = useState(true);
+    const [showPrints, setShowPrints] = useState(true);
     const [activeTab, setActiveTab] = useState(getTabFromHash);
     const [logViewerData, setLogViewerData] = useState({ lines: [], highlight: -1, offset: 0 });
     const workerRef = useRef(null);
@@ -789,9 +1082,24 @@ const App = () => {
         }
     }, []); // Empty dependency array as it has no external dependencies
 
+    // Show a line range (e.g. a config dump) in the log explorer
+    const handleShowLines = useCallback((line, end) => {
+        window.location.hash = 'logExplorer';
+        workerRef.current.postMessage({
+            type: 'fetch_lines',
+            data: end !== undefined ? { line, end } : { line, context: 100 }
+        });
+    }, []);
+
+    const handleSelectView = (selection) => {
+        setSelectedSession(selection);
+        window.location.hash = 'dashboard';
+    };
+
     const toggleTheme = () => setTheme(prev => prev === 'dark' ? 'light' : 'dark');
     const handleSyncZoomToggle = () => setSyncZoom(prev => !prev);
     const handleShowIdleToggle = () => setShowIdle(prev => !prev);
+    const handleShowPrintsToggle = () => setShowPrints(prev => !prev);
 
     return (
         <div className="app-container">
@@ -826,6 +1134,7 @@ const App = () => {
                         <div className="tab-navigation">
                             <button onClick={() => window.location.hash = 'dashboard'} className={activeTab === 'dashboard' ? 'active' : ''}>Dashboard</button>
                             <button onClick={() => window.location.hash = 'logExplorer'} className={activeTab === 'logExplorer' ? 'active' : ''}>Log Explorer</button>
+                            <button onClick={() => window.location.hash = 'logInfo'} className={activeTab === 'logInfo' ? 'active' : ''}>Log Info</button>
                         </div>
                         <div className="tab-content">
                             {activeTab === 'dashboard' && (
@@ -839,8 +1148,13 @@ const App = () => {
                                     onSyncZoomToggle={handleSyncZoomToggle}
                                     showIdle={showIdle}
                                     onShowIdleToggle={handleShowIdleToggle}
+                                    showPrints={showPrints}
+                                    onShowPrintsToggle={handleShowPrintsToggle}
                                     onPointClick={handlePointClick}
                                 />
+                            )}
+                            {activeTab === 'logInfo' && (
+                                <LogInfo logData={logData} onShowLines={handleShowLines} onSelectView={handleSelectView} />
                             )}
                             {activeTab === 'logExplorer' && (
                                 <LogViewer logViewerData={logViewerData} />
