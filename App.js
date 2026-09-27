@@ -129,7 +129,8 @@ function getBaseLayout(theme) {
         plot_bgcolor: 'rgba(0,0,0,0)',
         font: { color: colors.text, size: 12 },
         legend: { orientation: 'h', x: 0.01, y: -0.2, xanchor: 'left', yanchor: 'top', font: { size: 12 } },
-        xaxis: { title: { text: 'Time', font: { size: 14 }, standoff: 15 }, gridcolor: colors.grid, type: 'date', zerolinecolor: colors.zeroline, gridwidth: 0.5, griddash: 'dot', tickfont: { size: 12 }, titlefont: { size: 14 } },
+        xaxis: { title: { text: 'Time', font: { size: 14 }, standoff: 15 }, gridcolor: colors.grid, type: 'date', zerolinecolor: colors.zeroline, gridwidth: 0.5, griddash: 'dot', tickfont: { size: 12 }, titlefont: { size: 14 },
+            showspikes: true, spikemode: 'across', spikesnap: 'hovered data', spikethickness: 1, spikedash: 'solid', spikecolor: colors.zeroline },
         yaxis: { title: { text: '', font: { size: 14 }, standoff: 10 }, gridcolor: colors.grid, zerolinecolor: colors.zeroline, gridwidth: 0.5, griddash: 'dot', tickfont: { size: 12 }, titlefont: { size: 14 }, tickformat: ',.2r', automargin: true },
         yaxis2: { title: { text: '', font: { size: 14 }, standoff: 10 }, overlaying: 'y', side: 'right', tickfont: { size: 12 }, titlefont: { size: 14 }, showgrid: false, tickmode: 'sync', tickformat: ',.2r', automargin: true },
         margin: { t: 50, b: 80, l: 70, r: 70 },
@@ -250,12 +251,14 @@ function sampleSteps(time, y, lines, from, to, bucketMs) {
 }
 
 /**
- * Hover text for one trace. Plotly's default unified-hover label shows
- * "(time, value)" whenever a trace's nearest point isn't exactly at the
- * header time, which downsampled traces almost never are.
+ * Tooltip value text for a hover format: '.1%' style percentages, otherwise
+ * up to N significant digits (',.6~r' style).
  */
-function hoverTemplate(format, hasText) {
-    return `%{y:${format}}${hasText ? ' (%{text})' : ''}`;
+function formatHoverValue(value, format = ',.6~r') {
+    if (typeof value !== 'number' || value !== value) return '—';
+    const digits = /\.(\d+)/.exec(format);
+    if (format.endsWith('%')) return `${(value * 100).toFixed(digits ? +digits[1] : 0)}%`;
+    return value.toLocaleString(undefined, { maximumSignificantDigits: digits ? +digits[1] : 6 });
 }
 
 /**
@@ -273,21 +276,23 @@ function buildTraces(series, data, view, range, widthPx) {
     const s0 = Math.max(bounds[0], lowerBound(data.time, lo - margin, bounds[0], bounds[1]) - 1);
     const s1 = Math.min(bounds[1], lowerBound(data.time, hi + margin, bounds[0], bounds[1]) + 1);
 
+    // Plotly still reports hover points but draws no label; the chart shows its own tooltip at the pointer
+    const hoverOnly = { hoverinfo: 'none' };
     // `lines` are log line numbers; `trace.line` is Plotly's line style
     return series.map(({ y, time, lines, kind, text, hoverFormat = ',.6~r', ...trace }) => {
         if (!time) {
             const d = downsample(data.time, y, data.line, s0, s1, bucketMs, idleGapMs);
-            return { type: 'scatter', mode: 'lines', hovertemplate: hoverTemplate(hoverFormat), ...trace, x: d.x, y: d.y, customdata: d.lines };
+            return { type: 'scatter', mode: 'lines', ...hoverOnly, ...trace, meta: { hoverFormat }, x: d.x, y: d.y, customdata: d.lines };
         }
         if (kind === 'point') {
             const i0 = lowerBound(time, Math.max(start, lo - margin));
             const i1 = upperBound(time, Math.min(end, hi + margin));
             const pick = (arr) => arr && Array.from(arr.slice(i0, i1));
-            return { type: 'scatter', mode: 'markers', hovertemplate: hoverTemplate(hoverFormat, !!text), ...trace,
+            return { type: 'scatter', mode: 'markers', ...hoverOnly, ...trace, meta: { hoverFormat },
                 x: pick(time), y: pick(y), text: pick(text), customdata: pick(lines) };
         }
         const d = sampleSteps(time, y, lines, Math.max(start, lo - margin), Math.min(end, hi + margin), bucketMs);
-        return { type: 'scatter', mode: 'lines', hovertemplate: hoverTemplate(hoverFormat), ...trace,
+        return { type: 'scatter', mode: 'lines', ...hoverOnly, ...trace, meta: { hoverFormat },
             line: { shape: 'hv', ...trace.line }, x: d.x, y: d.y, customdata: d.lines };
     });
 }
@@ -298,6 +303,7 @@ function buildTraces(series, data, view, range, widthPx) {
  */
 const PlotlyChart = React.memo(({ chart, theme, markers, data, view, range, syncZoom, onRangeChange, onPointClick }) => {
     const chartRef = useRef(null);
+    const tooltipRef = useRef(null);
     const [visible, setVisible] = useState(false);
     const [localRange, setLocalRange] = useState(null);
     const [uiRevision, setUiRevision] = useState(0);
@@ -373,6 +379,45 @@ const PlotlyChart = React.memo(({ chart, theme, markers, data, view, range, sync
             setUiRevision(revision => revision + 1);
             setRange(null);
         });
+        // Own tooltip that follows the pointer (Plotly's unified box jumps between traces)
+        const tooltip = tooltipRef.current;
+        const place = (clientX, clientY) => {
+            const margin = 14, rect = tooltip.getBoundingClientRect();
+            const left = clientX + margin + rect.width > window.innerWidth ? clientX - margin - rect.width : clientX + margin;
+            const top = clientY + margin + rect.height > window.innerHeight ? clientY - margin - rect.height : clientY + margin;
+            tooltip.style.transform = `translate(${Math.max(0, left)}px, ${Math.max(0, top)}px)`;
+        };
+        plotDiv.on('plotly_hover', (eventData) => {
+            const points = eventData.points.filter(point => point.y === point.y && point.y !== null);
+            if (!points.length) return;
+            tooltip.replaceChildren();
+            const header = document.createElement('div');
+            header.className = 'hover-tooltip-time';
+            header.textContent = new Date(parsePlotlyDate(points[0].x)).toLocaleString();
+            tooltip.appendChild(header);
+            for (const point of points.sort((a, b) => a.curveNumber - b.curveNumber)) {
+                const row = document.createElement('div');
+                row.className = 'hover-tooltip-row';
+                const key = document.createElement('span');
+                key.className = 'hover-tooltip-key';
+                const style = point.fullData;
+                key.style.borderColor = (style.mode === 'markers' ? style.marker.color : style.line.color) || 'currentColor';
+                const value = document.createElement('strong');
+                value.textContent = formatHoverValue(point.y, (point.data.meta || {}).hoverFormat) + (point.text ? ` (${point.text})` : '');
+                const name = document.createElement('span');
+                name.className = 'hover-tooltip-name';
+                name.textContent = point.data.name || '';
+                row.append(key, value, name);
+                tooltip.appendChild(row);
+            }
+            tooltip.style.display = 'block';
+            if (eventData.event) place(eventData.event.clientX, eventData.event.clientY);
+        });
+        plotDiv.on('plotly_unhover', () => { tooltip.style.display = 'none'; });
+        plotDiv.addEventListener('mousemove', (event) => {
+            if (tooltip.style.display === 'block') place(event.clientX, event.clientY);
+        });
+        plotDiv.addEventListener('mouseleave', () => { tooltip.style.display = 'none'; });
         plotDiv.on('plotly_click', (eventData) => {
             if (eventData.event.button !== 1 || eventData.points.length === 0) return;
             const lineNum = eventData.points[0].customdata;
@@ -383,7 +428,12 @@ const PlotlyChart = React.memo(({ chart, theme, markers, data, view, range, sync
         });
     }, [visible, chart, layout, data, view, range, localRange, uiRevision, size]);
 
-    return <div ref={chartRef} className="plotly-chart-container"></div>;
+    return (
+        <>
+            <div ref={chartRef} className="plotly-chart-container"></div>
+            <div ref={tooltipRef} className="hover-tooltip" role="tooltip"></div>
+        </>
+    );
 });
 
 const PRINT_OUTCOMES = {
