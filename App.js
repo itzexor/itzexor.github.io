@@ -441,7 +441,8 @@ function createEventMarkers(view, theme, { showIdle, showPrints }) {
             label = 'MCU';
             hoverText = event.texts.join('<br>');
         } else {
-            label = 'Start/Restart';
+            // A log that begins at a rollover has no printer start, just the rollover banner
+            label = event.text.startsWith('Log Rollover') ? 'Log rollover' : 'Start/Restart';
             hoverText = event.text;
         }
         const color = colors[event.type] || colors.start;
