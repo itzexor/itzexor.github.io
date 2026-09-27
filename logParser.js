@@ -18,8 +18,10 @@ const LOGIC_CONSTANTS = {
     MAXBUFFER_KLIPPER: 1.0,
     STATS_INTERVAL: 5.0,
     TASK_MAX: 0.0025,
-    // Stats are only logged while the printer is active; traces are broken across longer gaps
-    MAX_SAMPLE_GAP: 10.0
+    // Stats are logged every second while anything is active (heater target or
+    // above 50C, queued motion, SD print). A longer silence is an idle period:
+    // it is shaded and traces are broken across it.
+    IDLE_GAP: 60.0
 };
 
 /**
@@ -312,6 +314,18 @@ function computeDerivedMetrics(store, n, result) {
     }
 }
 
+/**
+ * Gaps of at least IDLE_GAP between Stats lines, as [start, end] unix ms pairs.
+ */
+function findIdlePeriods(time, n) {
+    const minGap = LOGIC_CONSTANTS.IDLE_GAP * 1000;
+    const periods = [];
+    for (let i = 1; i < n; i++) {
+        if (time[i] - time[i - 1] >= minGap) periods.push([time[i - 1], time[i]]);
+    }
+    return periods;
+}
+
 function parseKlipperLog(logContent) {
     const lines = logContent.split('\n');
     const result = {
@@ -319,6 +333,7 @@ function parseKlipperLog(logContent) {
         line: null,
         metrics: {},
         labels: {},
+        idlePeriods: [],
         sessions: [],
         events: [],
         devices: newDeviceSets(),
@@ -505,6 +520,7 @@ function parseKlipperLog(logContent) {
     meta.maxBufferSource = maxBuffer.source;
 
     computeDerivedMetrics(store, n, result);
+    result.idlePeriods = findIdlePeriods(store.time, n);
 
     // Trim to the samples actually used (lines without sysload are skipped)
     const trim = (arr) => arr.length === n ? arr : arr.slice(0, n);
@@ -553,5 +569,5 @@ function getTransferables(result) {
 // Functions the web worker needs; App.js injects their source into the worker
 const PARSER_FUNCTIONS = [
     parseAsctime, newDeviceSets, createStore, getColumn, resolveKey, registerDevice, parseStatsLine,
-    parseSessionStats, sortStore, detectMaxBuffer, findPrintResets, computeDerivedMetrics, parseKlipperLog, getTransferables
+    parseSessionStats, sortStore, detectMaxBuffer, findPrintResets, computeDerivedMetrics, findIdlePeriods, parseKlipperLog, getTransferables
 ];

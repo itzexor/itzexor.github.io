@@ -141,7 +141,7 @@ function lowerBound(arr, value, lo, hi) {
 /**
  * Reduce samples [i0, i1) to at most a min and a max per time bucket, which
  * keeps spikes visible. NaN samples are skipped and a NaN point is inserted
- * wherever consecutive samples are more than maxGapMs apart, so lines break
+ * wherever consecutive samples are at least maxGapMs apart, so lines break
  * across idle periods.
  */
 function downsample(time, y, lines, i0, i1, bucketMs, maxGapMs) {
@@ -159,7 +159,7 @@ function downsample(time, y, lines, i0, i1, bucketMs, maxGapMs) {
         const v = y[i];
         if (v !== v) continue;
         const t = time[i];
-        if (t - lastTime > maxGapMs) {
+        if (t - lastTime >= maxGapMs) {
             flush();
             xs.push((lastTime + t) / 2); ys.push(NaN); ls.push(-1);
         }
@@ -191,7 +191,7 @@ function buildTraces(series, data, bounds, range, widthPx) {
     const i0 = Math.max(bounds[0], lowerBound(time, lo - margin, bounds[0], bounds[1]) - 1);
     const i1 = Math.min(bounds[1], lowerBound(time, hi + margin, bounds[0], bounds[1]) + 1);
     const bucketMs = Math.max(1, (hi - lo) / Math.max(200, widthPx));
-    const maxGapMs = LOGIC_CONSTANTS.MAX_SAMPLE_GAP * 1000;
+    const maxGapMs = LOGIC_CONSTANTS.IDLE_GAP * 1000;
     return series.map(({ y, ...trace }) => {
         const d = downsample(time, y, line, i0, i1, bucketMs, maxGapMs);
         return { type: 'scatter', mode: 'lines', ...trace, x: d.x, y: d.y, customdata: d.lines };
@@ -282,8 +282,16 @@ const PlotlyChart = React.memo(({ chart, theme, markers, data, bounds, range, sy
 /**
  * Annotations for shutdowns etc
  */
-function createEventMarkers(events, theme) {
+function createEventMarkers(events, theme, idlePeriods) {
     const shapes = [], annotations = [];
+    const idleColor = theme === 'dark' ? 'rgba(255, 255, 255, 0.07)' : 'rgba(0, 0, 0, 0.06)';
+    for (const [start, end] of idlePeriods) {
+        shapes.push({
+            type: 'rect', layer: 'below', x0: start, x1: end,
+            y0: 0, y1: 1, yref: 'paper',
+            fillcolor: idleColor, line: { width: 0 }
+        });
+    }
     const shutdownColor = theme === 'dark' ? '#ef5350' : '#c62828';
     const startColor = '#4caf50';
     const implicitColor = '#ff9800';
@@ -453,17 +461,21 @@ function buildChartDefinitions(logData, view) {
  * contiguous ranges of the time-sorted columns.
  */
 function getSessionView(logData, selectedSession) {
-    const all = { bounds: [0, logData.time.length], events: logData.events, devices: logData.devices };
+    const all = { bounds: [0, logData.time.length], events: logData.events, devices: logData.devices, idlePeriods: logData.idlePeriods };
     if (selectedSession === 'all') return all;
     const session = logData.sessions.find(s => String(s.id) === String(selectedSession));
-    if (!session) return all;
-    return { bounds: [session.sampleStart, session.sampleEnd], events: session.events, devices: session.devices };
+    if (!session || session.dataPointCount === 0) return all;
+    const start = logData.time[session.sampleStart], end = logData.time[session.sampleEnd - 1];
+    const idlePeriods = logData.idlePeriods
+        .filter(([idleStart, idleEnd]) => idleStart < end && idleEnd > start)
+        .map(([idleStart, idleEnd]) => [Math.max(idleStart, start), Math.min(idleEnd, end)]);
+    return { bounds: [session.sampleStart, session.sampleEnd], events: session.events, devices: session.devices, idlePeriods };
 }
 
 /**
  * Session Dropdown
  */
-const ControlsBar = ({ filename, sessions, selectedSession, onSessionChange, syncZoom, onSyncZoomToggle, meta }) => {
+const ControlsBar = ({ filename, sessions, selectedSession, onSessionChange, syncZoom, onSyncZoomToggle, showIdle, onShowIdleToggle, meta }) => {
     if (!filename) return null;
     const software = meta ? [meta.app, meta.version].filter(Boolean).join(' ') : '';
     return (
@@ -486,6 +498,10 @@ const ControlsBar = ({ filename, sessions, selectedSession, onSessionChange, syn
             <div className="sync-zoom-toggle">
                 <label htmlFor="sync-zoom-checkbox">Sync Zoom</label>
                 <input type="checkbox" id="sync-zoom-checkbox" checked={syncZoom} onChange={onSyncZoomToggle} />
+            </div>
+            <div className="sync-zoom-toggle" title="Shade gaps of a minute or more with no Stats output (klippy only logs Stats while a heater or motion is active)">
+                <label htmlFor="idle-checkbox">Shade Idle</label>
+                <input type="checkbox" id="idle-checkbox" checked={showIdle} onChange={onShowIdleToggle} />
             </div>
             {meta && (
                 <div className="log-meta">
@@ -521,7 +537,7 @@ function formatUtcOffset(tzOffset) {
 /**
  * Actual Chart Data Handling
  */
-const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange, syncZoom, onSyncZoomToggle, onPointClick }) => {
+const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange, syncZoom, onSyncZoomToggle, showIdle, onShowIdleToggle, onPointClick }) => {
   const [xAxisRange, setXAxisRange] = useState(null);
 
   useEffect(() => {
@@ -530,7 +546,7 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
 
   const view = useMemo(() => getSessionView(logData, selectedSession), [logData, selectedSession]);
   const data = useMemo(() => ({ time: logData.time, line: logData.line }), [logData]);
-  const markers = useMemo(() => createEventMarkers(view.events, theme), [view, theme]);
+  const markers = useMemo(() => createEventMarkers(view.events, theme, showIdle ? view.idlePeriods : []), [view, theme, showIdle]);
   const charts = useMemo(() => buildChartDefinitions(logData, view), [logData, view]);
 
   // Start bounded to the data (plus nearby event markers) rather than letting
@@ -562,6 +578,8 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
         onSessionChange={onSessionChange}
         syncZoom={syncZoom}
         onSyncZoomToggle={onSyncZoomToggle}
+        showIdle={showIdle}
+        onShowIdleToggle={onShowIdleToggle}
         meta={logData.meta}
       />
       {!logData.meta.hasStats && (
@@ -701,6 +719,7 @@ const App = () => {
     const [theme, setTheme] = useState(systemPrefersDark ? 'dark' : 'light');
     const [selectedSession, setSelectedSession] = useState('all');
     const [syncZoom, setSyncZoom] = useState(true);
+    const [showIdle, setShowIdle] = useState(true);
     const [activeTab, setActiveTab] = useState(getTabFromHash);
     const [logViewerData, setLogViewerData] = useState({ lines: [], highlight: -1, offset: 0 });
     const workerRef = useRef(null);
@@ -772,6 +791,7 @@ const App = () => {
 
     const toggleTheme = () => setTheme(prev => prev === 'dark' ? 'light' : 'dark');
     const handleSyncZoomToggle = () => setSyncZoom(prev => !prev);
+    const handleShowIdleToggle = () => setShowIdle(prev => !prev);
 
     return (
         <div className="app-container">
@@ -817,6 +837,8 @@ const App = () => {
                                     onSessionChange={handleSessionChange}
                                     syncZoom={syncZoom}
                                     onSyncZoomToggle={handleSyncZoomToggle}
+                                    showIdle={showIdle}
+                                    onShowIdleToggle={handleShowIdleToggle}
                                     onPointClick={handlePointClick}
                                 />
                             )}
