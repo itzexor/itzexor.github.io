@@ -93,37 +93,68 @@ main {
 
 /* =============== COMPONENT STYLES =============== */
 /* File Uploader */
-.file-uploader {
-    padding: 30px;
-    border: 3px dashed var(--border-color);
+/* Open log button (header and empty state) and the full-window drop overlay */
+.open-log {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.open-log-name {
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.85em;
+    opacity: 0.7;
+}
+
+.open-log-button {
+    padding: 5px 12px;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    background-color: var(--surface-color);
+    color: var(--text-color);
+    font: inherit;
+    font-size: 0.9em;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.open-log-button:hover {
+    border-color: var(--primary-color);
+    color: var(--primary-color);
+}
+
+.drop-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 2000;
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    border: 4px dashed var(--primary-color);
+    background-color: rgba(var(--primary-color-rgb), 0.12);
+}
+
+.drop-overlay-message {
+    padding: 18px 28px;
     border-radius: 10px;
     background-color: var(--surface-color);
+    box-shadow: 0 5px 20px rgba(0, 0, 0, 0.25);
+    font-size: 1.3em;
+}
+
+.empty-state {
+    margin: 80px auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
     text-align: center;
-    width: 100%;
-    max-width: 800px;
-    margin: 15px auto;
-    cursor: pointer;
-    transition: all 0.3s ease;
-    box-sizing: border-box;
-}
-
-.file-uploader:hover {
-    background-color: var(--bg-color);
-    transform: translateY(-3px);
-    box-shadow: 0 5px 15px rgba(0, 0, 0, 0.1);
-}
-
-.file-uploader > * {
-    pointer-events: none;
-}
-
-.file-uploader input[type="file"] {
-    display: none;
-}
-
-.file-uploader.drag-over {
-    border-color: var(--primary-color);
-    background-color: rgba(var(--primary-color-rgb), 0.1);
+    opacity: 0.85;
 }
 
 /* Status Messages */
@@ -784,11 +815,6 @@ label.key-item {
         margin-top: 12px;
         justify-content: center;
         width: 100%;
-    }
-
-    .file-uploader {
-        padding: 20px;
-        margin: 10px auto;
     }
 }
 

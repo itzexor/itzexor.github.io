@@ -1481,37 +1481,73 @@ const ConfigViewer = ({ logData, onShowLines }) => {
 };
 
 /**
- * File Upload
+ * Toolbar-style "Open log" button (hidden file input).
  */
-const FileUpload = ({ onFileLoaded }) => {
-    const fileInputRef = useRef(null);
-    const [isDragging, setIsDragging] = useState(false);
-
-    const handleFileChange = (event) => {
-        const file = event.target.files[0];
-        if (file) onFileLoaded(file);
-    };
-    const handleDragOver = (e) => { e.preventDefault(); e.stopPropagation(); };
-    const handleDragEnter = (e) => { e.preventDefault(); e.stopPropagation(); setIsDragging(true); };
-    const handleDragLeave = (e) => { e.preventDefault(); e.stopPropagation(); setIsDragging(false); };
-    const handleDrop = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        setIsDragging(false);
-        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            onFileLoaded(e.dataTransfer.files[0]);
-        }
-    };
-
+const OpenLogButton = ({ onFileLoaded, filename }) => {
+    const inputRef = useRef(null);
     return (
-        <div
-            className={`file-uploader ${isDragging ? 'drag-over' : ''}`}
-            onClick={() => fileInputRef.current.click()}
-            onDrop={handleDrop} onDragOver={handleDragOver}
-            onDragEnter={handleDragEnter} onDragLeave={handleDragLeave}
-        >
-            <input type="file" accept=".log,.txt" onChange={handleFileChange} ref={fileInputRef} />
-            <p>Click or drag & drop to upload <code>klippy.log</code></p>
+        <div className="open-log">
+            {filename && <span className="open-log-name" title={filename}>{filename}</span>}
+            <button className="open-log-button" onClick={() => inputRef.current.click()} title="Open a klippy.log (or drop one anywhere on the page)">
+                📂 Open log
+            </button>
+            <input type="file" accept=".log,.txt,text/plain" ref={inputRef} hidden
+                onChange={e => {
+                    const file = e.target.files[0];
+                    if (file) onFileLoaded(file);
+                    // Allow opening the same file again
+                    e.target.value = '';
+                }} />
+        </div>
+    );
+};
+
+/**
+ * Full-window drop target, shown while a file is dragged over the page. Only
+ * file drags count, so dragging dashboard charts around doesn't trigger it.
+ */
+const DropOverlay = ({ onFileLoaded }) => {
+    const [active, setActive] = useState(false);
+    useEffect(() => {
+        // dragenter/dragleave also fire for every child element crossed, so count depth
+        let depth = 0;
+        const isFileDrag = (e) => e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files');
+        const onEnter = (e) => {
+            if (!isFileDrag(e)) return;
+            depth++;
+            setActive(true);
+        };
+        const onLeave = (e) => {
+            if (!isFileDrag(e)) return;
+            depth = Math.max(0, depth - 1);
+            if (depth === 0) setActive(false);
+        };
+        const onOver = (e) => {
+            if (isFileDrag(e)) e.preventDefault();
+        };
+        const onDrop = (e) => {
+            if (!isFileDrag(e)) return;
+            e.preventDefault();
+            depth = 0;
+            setActive(false);
+            const file = e.dataTransfer.files[0];
+            if (file) onFileLoaded(file);
+        };
+        window.addEventListener('dragenter', onEnter);
+        window.addEventListener('dragleave', onLeave);
+        window.addEventListener('dragover', onOver);
+        window.addEventListener('drop', onDrop);
+        return () => {
+            window.removeEventListener('dragenter', onEnter);
+            window.removeEventListener('dragleave', onLeave);
+            window.removeEventListener('dragover', onOver);
+            window.removeEventListener('drop', onDrop);
+        };
+    }, [onFileLoaded]);
+    if (!active) return null;
+    return (
+        <div className="drop-overlay">
+            <div className="drop-overlay-message">Drop <code>klippy.log</code> to open it</div>
         </div>
     );
 };
@@ -1909,13 +1945,13 @@ const App = () => {
         };
     }, []);
 
-    const handleFileLoaded = (file) => {
+    const handleFileLoaded = useCallback((file) => {
         setIsLoading(true);
         setLogData(null);
         setError(null);
         setFilename(file.name);
         workerRef.current.postMessage({ type: 'parse', data: { file } });
-    };
+    }, []);
     
     const handleSessionChange = (sessionId) => setSelectedSession(sessionId);
 
@@ -1953,9 +1989,10 @@ const App = () => {
             <header className="app-header">
                 <div className="header-content">
                     <h1>Klipper Log Visualizer 📈</h1>
-                    <p>Upload your <code>klippy.log</code> file to analyze printer performance.</p>
+                    <p>Drop a <code>klippy.log</code> anywhere on the page, or use <strong>Open log</strong>.</p>
                 </div>
                 <div className="header-controls">
+                    <OpenLogButton onFileLoaded={handleFileLoaded} filename={logData ? filename : null} />
                     <ThemeSwitcher theme={theme} toggleTheme={toggleTheme} />
                     <a
                         href="https://github.com/Sineos/sineos.github.io/tree/main"
@@ -1971,9 +2008,15 @@ const App = () => {
                 </div>
             </header>
 
+            <DropOverlay onFileLoaded={handleFileLoaded} />
             <main>
-                <FileUpload onFileLoaded={handleFileLoaded} />
-                {isLoading && <div className="status-message">Processing log file... ⚙️</div>}
+                {!logData && !isLoading && (
+                    <div className="empty-state">
+                        <p>Drop a <code>klippy.log</code> anywhere on this page to analyze it</p>
+                        <OpenLogButton onFileLoaded={handleFileLoaded} />
+                    </div>
+                )}
+                {isLoading && <div className="status-message">Processing {filename}... ⚙️</div>}
                 {error && <div className="error-message"><strong>Error:</strong> {error}</div>}
                 
                 {logData && (
