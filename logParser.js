@@ -357,8 +357,8 @@ function newLineEvents() {
 
 /**
  * "===== Config file =====" dump: the merged config (includes and SAVE_CONFIG
- * resolved) as section -> key -> value strings. Returns the dump and the index
- * of its closing line.
+ * resolved) as section -> key -> value strings, plus the raw lines for the
+ * config viewer. Returns the dump and the index of its closing line.
  */
 function parseConfigDump(lines, index) {
     const sections = {};
@@ -374,7 +374,7 @@ function parseConfigDump(lines, index) {
         const kv = current && line.match(/^([A-Za-z0-9_]+)\s*[=:]\s*(.*)$/);
         if (kv) current[kv[1]] = kv[2].trim();
     }
-    return { dump: { line: index, endLine: end, sections }, end };
+    return { dump: { line: index, endLine: end, sections, text: lines.slice(index + 1, end) }, end };
 }
 
 /**
@@ -700,7 +700,7 @@ function buildLogInfo(found, sessionStarts) {
     const configs = found.configs.map(dump => {
         let session = null;
         sessionStarts.forEach((start, k) => { if (start.lineIndex <= dump.line) session = k; });
-        return { line: dump.line, endLine: dump.endLine, session };
+        return { line: dump.line, endLine: dump.endLine, session, text: dump.text };
     });
     return { software: found.software, mcus, configs };
 }

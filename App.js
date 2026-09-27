@@ -1254,6 +1254,205 @@ const LogInfo = ({ logData, onShowLines, onSelectView }) => {
 };
 
 /**
+ * Config dump lines split into [sections]. Lines before the first header (rare)
+ * form a "(top)" section.
+ */
+function splitConfigSections(lines) {
+    const sections = [];
+    let current = null;
+    lines.forEach((text, offset) => {
+        const header = text.match(/^\[([^\]]+)\]\s*$/);
+        if (header) {
+            current = { name: header[1], offset, lines: [] };
+            sections.push(current);
+            return;
+        }
+        if (!current) {
+            if (!text.trim()) return;
+            current = { name: '(top)', offset, lines: [] };
+            sections.push(current);
+        }
+        current.lines.push(text);
+    });
+    for (const section of sections) {
+        while (section.lines.length && !section.lines[section.lines.length - 1].trim()) section.lines.pop();
+        section.keys = section.lines.filter(line => /^[A-Za-z0-9_.-]+\s*[:=]/.test(line)).length;
+    }
+    return sections;
+}
+
+/**
+ * Section kind used for grouping: the first word of its name, with numbered
+ * or lettered variants folded together (stepper_x/_y/_z, extruder/extruder1).
+ */
+function configSectionType(name) {
+    const first = name.split(' ')[0];
+    if (/^stepper_/.test(first)) return 'stepper';
+    if (/^extruder\d*$/.test(first)) return 'extruder';
+    return first;
+}
+
+/**
+ * Sections grouped by type in order of first appearance. Types with a single
+ * section stay ungrouped.
+ */
+function groupConfigSections(sections) {
+    const groups = [];
+    const byType = new Map();
+    for (const section of sections) {
+        const type = configSectionType(section.name);
+        let group = byType.get(type);
+        if (!group) {
+            group = { type, sections: [] };
+            byType.set(type, group);
+            groups.push(group);
+        }
+        group.sections.push(section);
+    }
+    return groups;
+}
+
+/**
+ * Text with case-insensitive matches of `query` wrapped in <mark>.
+ */
+function highlightText(text, query) {
+    if (!query) return text;
+    const parts = [];
+    const lower = text.toLowerCase();
+    let from = 0, at;
+    while ((at = lower.indexOf(query, from)) >= 0) {
+        if (at > from) parts.push(text.slice(from, at));
+        parts.push(<mark key={at}>{text.slice(at, at + query.length)}</mark>);
+        from = at + query.length;
+    }
+    parts.push(text.slice(from));
+    return parts;
+}
+
+const ConfigLine = ({ text, query }) => {
+    if (/^\s*[#;]/.test(text)) return <div className="cfg-line cfg-comment">{highlightText(text, query)}</div>;
+    const kv = text.match(/^([A-Za-z0-9_.-]+)(\s*[:=]\s*)(.*)$/);
+    if (!kv) return <div className="cfg-line">{highlightText(text, query) || ' '}</div>;
+    return (
+        <div className="cfg-line">
+            <span className="cfg-key">{highlightText(kv[1], query)}</span>
+            <span className="cfg-sep">{kv[2]}</span>
+            {highlightText(kv[3], query)}
+        </div>
+    );
+};
+
+const ConfigSection = ({ section, dumpLine, open, onToggle, query, onShowLines }) => (
+    <div className={`cfg-section ${open ? 'open' : ''}`}>
+        <div className="cfg-section-header" onClick={onToggle}>
+            <span className="cfg-caret">{open ? '▾' : '▸'}</span>
+            <span className="cfg-section-name">[{highlightText(section.name, query)}]</span>
+            <span className="cfg-count">{section.keys} {section.keys === 1 ? 'key' : 'keys'}</span>
+            <button className="link-button cfg-log-link" onClick={e => { e.stopPropagation(); onShowLines(dumpLine + 1 + section.offset); }}>
+                log line {dumpLine + 2 + section.offset}
+            </button>
+        </div>
+        {open && (
+            <div className="cfg-body">
+                {section.lines.map((line, k) => <ConfigLine key={k} text={line} query={query} />)}
+            </div>
+        )}
+    </div>
+);
+
+/**
+ * Config tab: the config dump(s) klippy logs at startup, as collapsible
+ * sections grouped by type, with search.
+ */
+const ConfigViewer = ({ logData, onShowLines }) => {
+    const configs = logData.info.configs;
+    const [dumpIndex, setDumpIndex] = useState(configs.length - 1);
+    const [query, setQuery] = useState('');
+    const [openSections, setOpenSections] = useState(() => new Set());
+    const [openGroups, setOpenGroups] = useState(() => new Set());
+
+    const dump = configs[Math.min(dumpIndex, configs.length - 1)];
+    const sections = useMemo(() => splitConfigSections(dump.text), [dump]);
+    const groups = useMemo(() => groupConfigSections(sections), [sections]);
+    const needle = query.trim().toLowerCase();
+    const matches = useMemo(() => {
+        if (!needle) return null;
+        return new Set(sections.filter(section =>
+            section.name.toLowerCase().includes(needle) || section.lines.some(line => line.toLowerCase().includes(needle))));
+    }, [sections, needle]);
+
+    const toggle = (setter, key) => setter(prev => {
+        const next = new Set(prev);
+        if (next.has(key)) next.delete(key); else next.add(key);
+        return next;
+    });
+    const expandAll = () => {
+        setOpenSections(new Set(sections.map(section => section.offset)));
+        setOpenGroups(new Set(groups.map(group => group.type)));
+    };
+    const collapseAll = () => {
+        setOpenSections(new Set());
+        setOpenGroups(new Set());
+    };
+    const download = () => {
+        const blob = new Blob([dump.text.join('\n') + '\n'], { type: 'text/plain' });
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = `printer-config${dump.session !== null ? `-session-${dump.session}` : ''}.cfg`;
+        link.click();
+        URL.revokeObjectURL(link.href);
+    };
+    const describeDump = (config) => {
+        const session = config.session !== null ? logData.sessions.find(s => s.id === config.session) : null;
+        return session ? `Session ${session.id} (${formatTime(session.startTime)})` : 'Log rollover header (previous run)';
+    };
+
+    // While searching, only matching sections show, and they're open
+    const isOpen = (section) => matches ? true : openSections.has(section.offset);
+    const renderSection = (section) => (
+        <ConfigSection key={section.offset} section={section} dumpLine={dump.line} query={needle}
+            open={isOpen(section)} onToggle={() => toggle(setOpenSections, section.offset)} onShowLines={onShowLines} />
+    );
+
+    return (
+        <div className="config-viewer">
+            <div className="config-toolbar">
+                {configs.length > 1 && (
+                    <select value={dumpIndex} onChange={e => setDumpIndex(+e.target.value)} title="klippy logs the config at every start">
+                        {configs.map((config, k) => <option key={config.line} value={k}>{describeDump(config)}</option>)}
+                    </select>
+                )}
+                <input type="search" placeholder="Search sections, keys and values…" value={query} onChange={e => setQuery(e.target.value)} />
+                <button onClick={expandAll}>Expand all</button>
+                <button onClick={collapseAll}>Collapse all</button>
+                <button onClick={download} title="The merged config klippy was running with (includes resolved)">Download .cfg</button>
+                <span className="config-summary">
+                    {matches ? `${matches.size} of ${sections.length} sections match` : `${sections.length} sections, ${dump.text.length} lines`}
+                </span>
+            </div>
+            <div className="config-sections">
+                {groups.map(group => {
+                    const shown = matches ? group.sections.filter(section => matches.has(section)) : group.sections;
+                    if (shown.length === 0) return null;
+                    if (group.sections.length === 1) return renderSection(shown[0]);
+                    const open = matches ? true : openGroups.has(group.type);
+                    return (
+                        <div key={group.type} className="cfg-group">
+                            <div className="cfg-group-header" onClick={() => toggle(setOpenGroups, group.type)}>
+                                <span className="cfg-caret">{open ? '▾' : '▸'}</span>
+                                <span className="cfg-section-name">{group.type}</span>
+                                <span className="cfg-count">{matches ? `${shown.length} of ${group.sections.length}` : group.sections.length} sections</span>
+                            </div>
+                            {open && <div className="cfg-group-body">{shown.map(renderSection)}</div>}
+                        </div>
+                    );
+                })}
+            </div>
+        </div>
+    );
+};
+
+/**
  * File Upload
  */
 const FileUpload = ({ onFileLoaded }) => {
@@ -1355,7 +1554,7 @@ const App = () => {
     
     const getTabFromHash = () => {
         const hash = window.location.hash.replace('#', '');
-        if (hash === 'logExplorer' || hash === 'logInfo') return hash;
+        if (hash === 'logExplorer' || hash === 'logInfo' || hash === 'config') return hash;
         return 'dashboard';
     };
 
@@ -1456,6 +1655,10 @@ const App = () => {
     const handleShowIdleToggle = () => setShowIdle(prev => !prev);
     const handleShowPrintsToggle = () => setShowPrints(prev => !prev);
 
+    // The Config tab only exists when the log has a config dump
+    const hasConfig = !!(logData && logData.info.configs.length);
+    const currentTab = activeTab === 'config' && !hasConfig ? 'dashboard' : activeTab;
+
     return (
         <div className="app-container">
             <header className="app-header">
@@ -1487,12 +1690,15 @@ const App = () => {
                 {logData && (
                     <div className="tab-container">
                         <div className="tab-navigation">
-                            <button onClick={() => window.location.hash = 'dashboard'} className={activeTab === 'dashboard' ? 'active' : ''}>Dashboard</button>
-                            <button onClick={() => window.location.hash = 'logExplorer'} className={activeTab === 'logExplorer' ? 'active' : ''}>Log Explorer</button>
-                            <button onClick={() => window.location.hash = 'logInfo'} className={activeTab === 'logInfo' ? 'active' : ''}>Log Info</button>
+                            <button onClick={() => window.location.hash = 'dashboard'} className={currentTab === 'dashboard' ? 'active' : ''}>Dashboard</button>
+                            <button onClick={() => window.location.hash = 'logExplorer'} className={currentTab === 'logExplorer' ? 'active' : ''}>Log Explorer</button>
+                            <button onClick={() => window.location.hash = 'logInfo'} className={currentTab === 'logInfo' ? 'active' : ''}>Log Info</button>
+                            {hasConfig && (
+                                <button onClick={() => window.location.hash = 'config'} className={currentTab === 'config' ? 'active' : ''}>Config</button>
+                            )}
                         </div>
                         <div className="tab-content">
-                            {activeTab === 'dashboard' && (
+                            {currentTab === 'dashboard' && (
                                 <Dashboard
                                     logData={logData}
                                     theme={theme}
@@ -1508,10 +1714,13 @@ const App = () => {
                                     onPointClick={handlePointClick}
                                 />
                             )}
-                            {activeTab === 'logInfo' && (
+                            {currentTab === 'config' && hasConfig && (
+                                <ConfigViewer logData={logData} onShowLines={handleShowLines} />
+                            )}
+                            {currentTab === 'logInfo' && (
                                 <LogInfo logData={logData} onShowLines={handleShowLines} onSelectView={handleSelectView} />
                             )}
-                            {activeTab === 'logExplorer' && (
+                            {currentTab === 'logExplorer' && (
                                 <LogViewer logViewerData={logViewerData} />
                             )}
                         </div>

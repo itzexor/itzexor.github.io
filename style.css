@@ -709,3 +709,123 @@ label.key-item {
 .hover-tooltip-name {
     opacity: 0.75;
 }
+
+/* =============== CONFIG VIEWER =============== */
+.config-viewer {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.config-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.config-toolbar input[type="search"] {
+    flex: 1 1 260px;
+    min-width: 200px;
+}
+
+.config-toolbar input,
+.config-toolbar select,
+.config-toolbar button {
+    padding: 6px 10px;
+    border: 1px solid var(--border-color);
+    border-radius: 5px;
+    background-color: var(--bg-color);
+    color: var(--text-color);
+    font: inherit;
+    font-size: 0.9em;
+}
+
+.config-toolbar button {
+    cursor: pointer;
+}
+
+.config-summary {
+    font-size: 0.85em;
+    opacity: 0.7;
+}
+
+.config-sections {
+    font-family: 'Courier New', Courier, monospace;
+    font-size: 0.9em;
+}
+
+.cfg-group-header,
+.cfg-section-header {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    padding: 4px 6px;
+    border-radius: 4px;
+    cursor: pointer;
+    user-select: none;
+}
+
+.cfg-group-header:hover,
+.cfg-section-header:hover {
+    background-color: rgba(var(--primary-color-rgb), 0.08);
+}
+
+.cfg-group-header .cfg-section-name {
+    font-weight: 600;
+}
+
+.cfg-group-body {
+    margin-left: 18px;
+    border-left: 1px solid var(--border-color);
+    padding-left: 6px;
+}
+
+.cfg-caret {
+    width: 1em;
+    color: var(--primary-color);
+}
+
+.cfg-section-name {
+    color: var(--primary-color);
+}
+
+.cfg-count {
+    font-size: 0.85em;
+    opacity: 0.6;
+}
+
+.cfg-log-link {
+    margin-left: auto;
+    font-size: 0.85em;
+    opacity: 0;
+}
+
+.cfg-section-header:hover .cfg-log-link {
+    opacity: 1;
+}
+
+.cfg-body {
+    margin: 2px 0 8px 24px;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.cfg-key {
+    font-weight: 600;
+}
+
+.cfg-sep {
+    opacity: 0.6;
+}
+
+.cfg-comment {
+    opacity: 0.55;
+    font-style: italic;
+}
+
+.config-viewer mark {
+    background-color: rgba(251, 192, 45, 0.55);
+    color: inherit;
+    border-radius: 2px;
+}
