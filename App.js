@@ -18,15 +18,8 @@ function createWorkerBlobURL() {
         let allSessions = [];
 
         // Bring in parsing logic
-        const LOGIC_CONSTANTS = {
-            KEYS_TO_PREFIX: new Set(${JSON.stringify(Array.from(LOGIC_CONSTANTS.KEYS_TO_PREFIX))}),
-            MAXBANDWIDTH: ${LOGIC_CONSTANTS.MAXBANDWIDTH},
-            MAXBUFFER: ${LOGIC_CONSTANTS.MAXBUFFER},
-            STATS_INTERVAL: ${LOGIC_CONSTANTS.STATS_INTERVAL},
-            TASK_MAX: ${LOGIC_CONSTANTS.TASK_MAX}
-        };
-        const findPrintResets = ${findPrintResets.toString()};
-        const parseKlipperLog = ${parseKlipperLog.toString()};
+        const LOGIC_CONSTANTS = ${JSON.stringify(LOGIC_CONSTANTS)};
+        ${PARSER_FUNCTIONS.map(fn => fn.toString()).join('\n')}
 
         // Handle messages from the main thread
         self.onmessage = (event) => {
@@ -53,8 +46,9 @@ function createWorkerBlobURL() {
                                 metrics: fullMetrics,
                                 events: allEvents,
                                 devices: allDevices,
-                                sessions: allSessions
-                            } 
+                                sessions: allSessions,
+                                meta: processedData.meta
+                            }
                         });
                     } catch (error) {
                         self.postMessage({ status: 'error', message: error.message });
@@ -165,24 +159,33 @@ function normalizeAxis(axis) {
 };
 
 /**
+ * Plotly can't resolve CSS variables, so the theme colors from style.css are mirrored here.
+ */
+const PLOT_COLORS = {
+    light: { text: '#212121', grid: 'rgba(0, 0, 0, 0.1)', zeroline: 'rgba(0, 0, 0, 0.25)', primary: '#0288d1' },
+    dark: { text: '#f5f5f5', grid: 'rgba(255, 255, 255, 0.3)', zeroline: 'rgba(255, 255, 255, 0.45)', primary: '#4fc3f7' }
+};
+
+/**
  * Plotly chart component.
  */
 const PlotlyChart = React.memo(({ data, layout, title, theme, onRelayout, xAxisRange, onPointClick }) => {
     const chartRef = useRef(null);
 
     const finalLayout = useMemo(() => {
+        const colors = PLOT_COLORS[theme] || PLOT_COLORS.light;
         const baseLayout = {
-            title: { text: `<b>${title}</b>`, font: { color: 'var(--text-color)', size: 16 }, x: 0.05, xanchor: 'left' },
+            title: { text: `<b>${title}</b>`, font: { color: colors.text, size: 16 }, x: 0.05, xanchor: 'left' },
             paper_bgcolor: 'rgba(0,0,0,0)',
             plot_bgcolor: 'rgba(0,0,0,0)',
-            font: { color: 'var(--text-color)', size: 12 },
+            font: { color: colors.text, size: 12 },
             legend: { orientation: 'h', x: 0.01, y: -0.2, xanchor: 'left', yanchor: 'top', font: { size: 12 } },
-            xaxis: { title: { text: 'Time', font: { size: 14 }, standoff: 15 }, gridcolor: 'var(--grid-color)', type: 'date', zerolinecolor: 'var(--zeroline-color)', gridwidth: 0.5, griddash: 'dot', tickfont: { size: 12 }, titlefont: { size: 14 } },
-            yaxis: { title: { text: '', font: { size: 14 }, standoff: 10 }, gridcolor: 'var(--grid-color)', zerolinecolor: 'var(--zeroline-color)', gridwidth: 0.5, griddash: 'dot', tickfont: { size: 12 }, titlefont: { size: 14 }, tickformat: ',.2r', automargin: true },
+            xaxis: { title: { text: 'Time', font: { size: 14 }, standoff: 15 }, gridcolor: colors.grid, type: 'date', zerolinecolor: colors.zeroline, gridwidth: 0.5, griddash: 'dot', tickfont: { size: 12 }, titlefont: { size: 14 } },
+            yaxis: { title: { text: '', font: { size: 14 }, standoff: 10 }, gridcolor: colors.grid, zerolinecolor: colors.zeroline, gridwidth: 0.5, griddash: 'dot', tickfont: { size: 12 }, titlefont: { size: 14 }, tickformat: ',.2r', automargin: true },
             yaxis2: { title: { text: '', font: { size: 14 }, standoff: 10 }, overlaying: 'y', side: 'right', tickfont: { size: 12 }, titlefont: { size: 14 }, showgrid: false, tickmode: 'sync', tickformat: ',.2r', automargin: true },
             margin: { t: 60, b: 80, l: 70, r: 70 },
             hovermode: 'x unified',
-            hoverlabel: { bgcolor: theme === 'dark' ? 'rgba(40, 40, 40, 0.95)' : 'rgba(255, 255, 255, 0.95)', bordercolor: 'var(--primary-color)', font: { color: theme === 'dark' ? '#ffffff' : '#212121', size: 12 } }
+            hoverlabel: { bgcolor: theme === 'dark' ? 'rgba(40, 40, 40, 0.95)' : 'rgba(255, 255, 255, 0.95)', bordercolor: colors.primary, font: { color: theme === 'dark' ? '#ffffff' : '#212121', size: 12 } }
         };
 
         const normalizedLayout = {...layout};
@@ -310,15 +313,16 @@ function createEventMarkers(events, theme) {
  * Plotly chart basic settings.
  */
 function getBaseLayout(theme) {
+    const colors = PLOT_COLORS[theme] || PLOT_COLORS.light;
     return {
         paper_bgcolor: 'rgba(0,0,0,0)',
         plot_bgcolor: 'rgba(0,0,0,0)',
-        font: { color: 'var(--text-color)', size: 12 },
+        font: { color: colors.text, size: 12 },
         legend: { orientation: 'h', x: 0.01, y: -0.2, xanchor: 'left', yanchor: 'top', font: { size: 12 } },
-        xaxis: { title: { text: 'Time', font: { size: 14 }, standoff: 15 }, gridcolor: 'var(--grid-color)', type: 'date', zerolinecolor: 'var(--zeroline-color)', gridwidth: 0.5, griddash: 'dot', tickfont: { size: 12 }, titlefont: { size: 14 } },
+        xaxis: { title: { text: 'Time', font: { size: 14 }, standoff: 15 }, gridcolor: colors.grid, type: 'date', zerolinecolor: colors.zeroline, gridwidth: 0.5, griddash: 'dot', tickfont: { size: 12 }, titlefont: { size: 14 } },
         margin: { t: 60, b: 80, l: 70, r: 70 },
         hovermode: 'x unified',
-        hoverlabel: { bgcolor: theme === 'dark' ? 'rgba(40, 40, 40, 0.95)' : 'rgba(255, 255, 255, 0.95)', bordercolor: 'var(--primary-color)', font: { color: theme === 'dark' ? '#ffffff' : '#212121', size: 12 } }
+        hoverlabel: { bgcolor: theme === 'dark' ? 'rgba(40, 40, 40, 0.95)' : 'rgba(255, 255, 255, 0.95)', bordercolor: colors.primary, font: { color: theme === 'dark' ? '#ffffff' : '#212121', size: 12 } }
     };
 }
 
@@ -405,8 +409,9 @@ const CHART_TEMPLATES = {
 /**
  * Session Dropdown
  */
-const ControlsBar = ({ filename, sessions, selectedSession, onSessionChange, syncZoom, onSyncZoomToggle }) => {
+const ControlsBar = ({ filename, sessions, selectedSession, onSessionChange, syncZoom, onSyncZoomToggle, meta }) => {
     if (!filename) return null;
+    const software = meta ? [meta.app, meta.version].filter(Boolean).join(' ') : '';
     return (
         <div className="file-session-container">
             <div className="session-selector">
@@ -428,6 +433,21 @@ const ControlsBar = ({ filename, sessions, selectedSession, onSessionChange, syn
                 <label htmlFor="sync-zoom-checkbox">Sync Zoom</label>
                 <input type="checkbox" id="sync-zoom-checkbox" checked={syncZoom} onChange={onSyncZoomToggle} />
             </div>
+            {meta && (
+                <div className="log-meta">
+                    {software && <span>{software}</span>}
+                    {meta.hasStats && (
+                        <span title={meta.maxBufferSource === 'inferred' ? 'Inferred from buffer_time while printing' : `Based on: ${meta.maxBufferSource}`}>
+                            Host buffer max: {meta.maxBuffer}s
+                        </span>
+                    )}
+                    {meta.timeApproximate && (
+                        <span className="log-meta-warning" title="The log has no 'Start printer' line, so the log rollover time was read in your browser's timezone">
+                            ⚠ Times may be offset by your timezone difference to the printer
+                        </span>
+                    )}
+                </div>
+            )}
         </div>
     );
 };
@@ -442,6 +462,28 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
       setXAxisRange(null);
   }, [logData, selectedSession]);
   
+  // Start bounded to the data (plus nearby event markers) rather than letting
+  // Plotly autorange over every shape and annotation.
+  const defaultRange = useMemo(() => {
+      if (!logData || !logData.metrics) return null;
+      let min = Infinity, max = -Infinity;
+      for (const metric of Object.values(logData.metrics)) {
+          if (!metric.x || metric.x.length === 0) continue;
+          min = Math.min(min, new Date(metric.x[0]).getTime());
+          max = Math.max(max, new Date(metric.x[metric.x.length - 1]).getTime());
+      }
+      if (!isFinite(min)) return null;
+      const slack = 5 * 60 * 1000;
+      let lo = min, hi = max;
+      for (const event of logData.events || []) {
+          const t = new Date(event.time).getTime();
+          if (t < lo && t >= min - slack) lo = t;
+          if (t > hi && t <= max + slack) hi = t;
+      }
+      const pad = Math.max((hi - lo) * 0.01, 1000);
+      return [lo - pad, hi + pad];
+  }, [logData]);
+
   const handleRelayout = useCallback((eventData) => {
       if (!syncZoom) return;
       if (eventData['xaxis.range[0]']) {
@@ -500,6 +542,8 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
 
   if (!logData) return null;
 
+  const visibleCharts = chartDefinitions.filter(c => c.data && c.data.length > 0 && c.data.some(t => t && t.x && t.x.length > 0));
+
   return (
     <div className="dashboard">
       <ControlsBar
@@ -509,8 +553,14 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
         onSessionChange={onSessionChange}
         syncZoom={syncZoom}
         onSyncZoomToggle={onSyncZoomToggle}
+        meta={logData.meta}
       />
-      {chartDefinitions.filter(c => c.data && c.data.length > 0 && c.data.some(t => t && t.x && t.x.length > 0)).map((chart) => (
+      {logData.meta && !logData.meta.hasStats && (
+          <div className="status-message">
+              This log contains no <code>Stats</code> lines. They are only logged while the printer is active, and Kalico can disable them with <code>log_statistics: False</code> or <code>minimal_logging: True</code> in <code>[danger_options]</code>.
+          </div>
+      )}
+      {visibleCharts.map((chart) => (
           <div key={chart.key} className="plotly-wrapper">
               <PlotlyChart
                   title={chart.title}
@@ -518,7 +568,7 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
                   layout={chart.layout}
                   theme={theme}
                   onRelayout={handleRelayout}
-                  xAxisRange={syncZoom ? xAxisRange : null}
+                  xAxisRange={(syncZoom && xAxisRange) || defaultRange}
                   onPointClick={onPointClick}
               />
           </div>

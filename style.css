@@ -245,6 +245,19 @@ main {
     color: #757575;
 }
 
+.log-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+    width: 100%;
+    font-size: 0.85em;
+    opacity: 0.8;
+}
+
+.log-meta-warning {
+    color: var(--error-text);
+}
+
 .file-session-container label {
     font-weight: 500;
     color: var(--primary-color);
