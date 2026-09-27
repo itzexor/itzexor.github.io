@@ -148,12 +148,11 @@ function upperBound(arr, value, lo = 0, hi = arr.length) {
 
 /**
  * Reduce samples [i0, i1) to at most a min and a max per time bucket, which
- * keeps spikes visible. A NaN point is inserted wherever consecutive samples
- * are at least maxGapMs apart, so lines break across idle periods. NaN
- * samples are skipped, or with keepGaps kept as breaks (step series use NaN
- * for "unknown").
+ * keeps spikes visible. NaN samples are skipped and a NaN point is inserted
+ * wherever consecutive samples are at least maxGapMs apart, so lines break
+ * across idle periods.
  */
-function downsample(time, y, lines, i0, i1, bucketMs, maxGapMs, keepGaps = false) {
+function downsample(time, y, lines, i0, i1, bucketMs, maxGapMs) {
     const xs = [], ys = [], ls = [];
     let bucket = NaN, minI = -1, maxI = -1, lastTime = NaN;
     const push = (i) => { xs.push(time[i]); ys.push(y[i]); ls.push(lines[i]); };
@@ -169,14 +168,8 @@ function downsample(time, y, lines, i0, i1, bucketMs, maxGapMs, keepGaps = false
     };
     for (let i = i0; i < i1; i++) {
         const v = y[i];
+        if (v !== v) continue;
         const t = time[i];
-        if (v !== v) {
-            if (keepGaps) {
-                flush();
-                pushGap(t);
-            }
-            continue;
-        }
         if (t - lastTime >= maxGapMs) {
             flush();
             pushGap((lastTime + t) / 2);
@@ -199,6 +192,49 @@ function downsample(time, y, lines, i0, i1, bucketMs, maxGapMs, keepGaps = false
 }
 
 /**
+ * Sample a step series (value holds until the next point) once per time
+ * bucket over [from, to]: the value in effect at the bucket start, plus the
+ * min/max of any changes inside the bucket. Hover then always finds a nearby
+ * point showing the value actually in effect, not the next change.
+ */
+function sampleSteps(time, y, lines, from, to, bucketMs) {
+    const xs = [], ys = [], ls = [];
+    const push = (t, i) => { xs.push(t); ys.push(y[i]); ls.push(lines[i]); };
+    let i = lowerBound(time, from) - 1;
+    if (i < 0) {
+        // Nothing is known before the first value
+        i = 0;
+        from = Math.max(from, time[0]);
+    }
+    if (!time.length || from > to) return { x: xs, y: ys, lines: ls };
+    for (let bucketStart = Math.floor(from / bucketMs) * bucketMs; bucketStart <= to; bucketStart += bucketMs) {
+        push(Math.max(bucketStart, from), i);
+        const bucketEnd = Math.min(bucketStart + bucketMs, to);
+        let minI = -1, maxI = -1;
+        while (i + 1 < time.length && time[i + 1] < bucketEnd) {
+            i++;
+            if (y[i] !== y[i]) continue;
+            if (minI < 0 || y[i] < y[minI]) minI = i;
+            if (maxI < 0 || y[i] > y[maxI]) maxI = i;
+        }
+        for (const k of [...new Set([minI, maxI, i])].filter(k => k >= 0 && time[k] >= bucketStart).sort((a, b) => a - b)) {
+            push(time[k], k);
+        }
+    }
+    push(to, i);
+    return { x: xs, y: ys, lines: ls };
+}
+
+/**
+ * Hover text for one trace. Plotly's default unified-hover label shows
+ * "(time, value)" whenever a trace's nearest point isn't exactly at the
+ * header time, which downsampled traces almost never are.
+ */
+function hoverTemplate(format, hasText) {
+    return `%{y:${format}}${hasText ? ' (%{text})' : ''}`;
+}
+
+/**
  * Build Plotly traces for the visible window (plus half a window either side
  * so panning doesn't expose empty edges). Series without their own `time` are
  * Stats columns aligned to data.time; step and point series carry their own.
@@ -214,26 +250,21 @@ function buildTraces(series, data, view, range, widthPx) {
     const s1 = Math.min(bounds[1], lowerBound(data.time, hi + margin, bounds[0], bounds[1]) + 1);
 
     // `lines` are log line numbers; `trace.line` is Plotly's line style
-    return series.map(({ y, time, lines, kind, text, ...trace }) => {
+    return series.map(({ y, time, lines, kind, text, hoverFormat = ',.6~r', ...trace }) => {
         if (!time) {
             const d = downsample(data.time, y, data.line, s0, s1, bucketMs, idleGapMs);
-            return { type: 'scatter', mode: 'lines', ...trace, x: d.x, y: d.y, customdata: d.lines };
+            return { type: 'scatter', mode: 'lines', hovertemplate: hoverTemplate(hoverFormat), ...trace, x: d.x, y: d.y, customdata: d.lines };
         }
-        const last = upperBound(time, Math.min(end, hi + margin));
         if (kind === 'point') {
             const i0 = lowerBound(time, Math.max(start, lo - margin));
-            const pick = (arr) => arr && Array.from(arr.slice(i0, last));
-            return { type: 'scatter', mode: 'markers', ...trace, x: pick(time), y: pick(y), text: pick(text), customdata: pick(lines) };
+            const i1 = upperBound(time, Math.min(end, hi + margin));
+            const pick = (arr) => arr && Array.from(arr.slice(i0, i1));
+            return { type: 'scatter', mode: 'markers', hovertemplate: hoverTemplate(hoverFormat, !!text), ...trace,
+                x: pick(time), y: pick(y), text: pick(text), customdata: pick(lines) };
         }
-        // Step: include the value in effect at the window start and hold the last value to the window end
-        const i0 = Math.max(0, lowerBound(time, lo - margin) - 1);
-        const d = downsample(time, y, lines, i0, last, bucketMs, Infinity, true);
-        const holdUntil = Math.min(end, hi + margin);
-        const lastY = d.y[d.y.length - 1];
-        if (d.x.length && lastY === lastY && d.x[d.x.length - 1] < holdUntil) {
-            d.x.push(holdUntil); d.y.push(lastY); d.lines.push(d.lines[d.lines.length - 1]);
-        }
-        return { type: 'scatter', mode: 'lines', ...trace, line: { shape: 'hv', ...trace.line }, x: d.x, y: d.y, customdata: d.lines };
+        const d = sampleSteps(time, y, lines, Math.max(start, lo - margin), Math.min(end, hi + margin), bucketMs);
+        return { type: 'scatter', mode: 'lines', hovertemplate: hoverTemplate(hoverFormat), ...trace,
+            line: { shape: 'hv', ...trace.line }, x: d.x, y: d.y, customdata: d.lines };
     });
 }
 
@@ -462,7 +493,7 @@ const CHART_TEMPLATES = {
         series: (metrics, labels, series) => [
             { y: metrics[`${heater}:temp`], name: `${heater} Temp`, yaxis: 'y1', line: { color: 'orange' } },
             { y: metrics[`${heater}:target`], name: `${heater} Target`, yaxis: 'y1', line: { color: 'blue' } },
-            { y: metrics[`${heater}:pwm`], name: `${heater} PWM`, yaxis: 'y2', line: { color: 'darkgray', width: 0.8, dash: 'dash' } },
+            { y: metrics[`${heater}:pwm`], name: `${heater} PWM`, yaxis: 'y2', hoverFormat: '.1%', line: { color: 'darkgray', width: 0.8, dash: 'dash' } },
             { ...fromSeries(series[`${heater}:target_set`]), name: 'New target', yaxis: 'y1', marker: { symbol: 'triangle-up', size: 9, color: 'blue' } },
             { ...fromSeries(series[`${heater}:in_range`]), name: 'Target reached', yaxis: 'y1', marker: { symbol: 'circle-open', size: 9, color: 'green', line: { width: 2 } } }
         ]
