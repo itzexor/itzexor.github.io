@@ -460,124 +460,171 @@ function createEventMarkers(view, theme, { showIdle, showPrints }) {
 };
 
 /**
- * Individual Chart definitions. `series(metrics, labels, series)` returns
- * trace specs: Stats columns as `y` aligned to logData.time, or step/point
- * series (own time axis) spread in via fromSeries().
+ * Chart specs are plain JSON, so dashboard layouts and custom charts can be
+ * saved:
+ *   { id, title, layout: { yaxis, yaxis2 },
+ *     series: [{ source, name, yaxis, line, marker, mode, visible, hoverFormat, scale }] }
+ * `source` names a Stats column (logData.metrics) or a step/point series
+ * (logData.series); the other series fields are Plotly trace properties.
  */
-const scaleColumn = (col, factor) => col && col.map(v => v * factor);
-const fromSeries = (s) => s ? { y: s.y, time: s.time, lines: s.line, kind: s.kind, text: s.text } : { y: null };
+function builtinChartSpecs(logData) {
+    const { metrics, labels, series, devices } = logData;
+    const specs = [];
 
-const CHART_TEMPLATES = {
-    SYSTEM_LOAD: {
+    specs.push({
+        id: 'sysload',
         title: 'System load utilization',
         layout: {
             yaxis: { title: 'Load (% of a core)', tickformat: ',.2r', automargin: true },
             yaxis2: { title: 'Available memory (KB)', overlaying: 'y', side: 'right', showgrid: false, tickformat: ',.3s', automargin: true }
         },
-        series: (metrics) => [
-            { y: metrics.sysload, name: 'System Load', yaxis: 'y1', line: { color: 'cyan' } },
-            { y: metrics['host:process_time'], name: 'Process Time', yaxis: 'y1', line: { color: 'red' } },
-            { y: metrics.memavail, name: 'System Memory', yaxis: 'y2', line: { color: 'yellow' } }
+        series: [
+            { source: 'sysload', name: 'System Load', yaxis: 'y1', line: { color: 'cyan' } },
+            { source: 'host:process_time', name: 'Process Time', yaxis: 'y1', line: { color: 'red' } },
+            { source: 'memavail', name: 'System Memory', yaxis: 'y2', line: { color: 'yellow' } }
         ]
-    },
-    MCU_PERFORMANCE: (mcu) => ({
-        title: `MCU '${mcu}' performance`,
-        layout: {
-            yaxis: { title: 'Usage (%)', rangemode: 'tozero', tickformat: ',.2r', automargin: true }
-        },
-        series: (metrics) => [
-            { y: metrics[`${mcu}:bandwidth`], name: 'Bandwidth', yaxis: 'y1', line: { color: 'green' } },
-            { y: metrics[`${mcu}:load`], name: 'MCU Load', yaxis: 'y1', line: { color: 'red' } },
-            { y: metrics['host:buffer'], name: 'Host Buffer', yaxis: 'y1', line: { color: 'cyan' } },
-            { y: scaleColumn(metrics[`${mcu}:mcu_awake`], 100 / LOGIC_CONSTANTS.STATS_INTERVAL), name: 'Awake Time', yaxis: 'y1', line: { color: 'yellow' } }
-        ]
-    }),
-    TEMPERATURE: (heater) => ({
-        title: `Temperature of ${heater}`,
-        layout: {
-            yaxis: { title: 'Temperature', tickformat: ',.2r', automargin: true },
-            yaxis2: { title: 'PWM', overlaying: 'y', side: 'right', range: [0, 1], autorange: false, showgrid: false, tickformat: ',.0%', automargin: true }
-        },
-        series: (metrics, labels, series) => [
-            { y: metrics[`${heater}:temp`], name: `${heater} Temp`, yaxis: 'y1', line: { color: 'orange' } },
-            { y: metrics[`${heater}:target`], name: `${heater} Target`, yaxis: 'y1', line: { color: 'blue' } },
-            { y: metrics[`${heater}:pwm`], name: `${heater} PWM`, yaxis: 'y2', hoverFormat: '.1%', line: { color: 'darkgray', width: 0.8, dash: 'dash' } },
-            { ...fromSeries(series[`${heater}:target_set`]), name: 'New target', yaxis: 'y1', marker: { symbol: 'triangle-up', size: 9, color: 'blue' } },
-            { ...fromSeries(series[`${heater}:in_range`]), name: 'Target reached', yaxis: 'y1', marker: { symbol: 'circle-open', size: 9, color: 'green', line: { width: 2 } } }
-        ]
-    }),
-    TOOLHEAD_LIMITS: {
+    });
+
+    for (const mcu of devices.mcu) {
+        specs.push({
+            id: `mcu-${mcu}`,
+            title: `MCU '${mcu}' performance`,
+            layout: { yaxis: { title: 'Usage (%)', rangemode: 'tozero', tickformat: ',.2r', automargin: true } },
+            series: [
+                { source: `${mcu}:bandwidth`, name: 'Bandwidth', yaxis: 'y1', line: { color: 'green' } },
+                { source: `${mcu}:load`, name: 'MCU Load', yaxis: 'y1', line: { color: 'red' } },
+                { source: 'host:buffer', name: 'Host Buffer', yaxis: 'y1', line: { color: 'cyan' } },
+                { source: `${mcu}:mcu_awake`, scale: 100 / LOGIC_CONSTANTS.STATS_INTERVAL, name: 'Awake Time', yaxis: 'y1', line: { color: 'yellow' } }
+            ]
+        });
+    }
+
+    for (const heater of devices.heaters) {
+        specs.push({
+            id: `heater-${heater}`,
+            title: `Temperature of ${heater}`,
+            layout: {
+                yaxis: { title: 'Temperature', tickformat: ',.2r', automargin: true },
+                yaxis2: { title: 'PWM', overlaying: 'y', side: 'right', range: [0, 1], autorange: false, showgrid: false, tickformat: ',.0%', automargin: true }
+            },
+            series: [
+                { source: `${heater}:temp`, name: `${heater} Temp`, yaxis: 'y1', line: { color: 'orange' } },
+                { source: `${heater}:target`, name: `${heater} Target`, yaxis: 'y1', line: { color: 'blue' } },
+                { source: `${heater}:pwm`, name: `${heater} PWM`, yaxis: 'y2', hoverFormat: '.1%', line: { color: 'darkgray', width: 0.8, dash: 'dash' } },
+                { source: `${heater}:target_set`, name: 'New target', yaxis: 'y1', marker: { symbol: 'triangle-up', size: 9, color: 'blue' } },
+                { source: `${heater}:in_range`, name: 'Target reached', yaxis: 'y1', marker: { symbol: 'circle-open', size: 9, color: 'green', line: { width: 2 } } }
+            ]
+        });
+    }
+
+    specs.push({
+        id: 'toolhead-limits',
         title: 'Toolhead limits',
         layout: {
             yaxis: { title: 'Acceleration (mm/s²)', rangemode: 'tozero', automargin: true },
             yaxis2: { title: 'Velocity (mm/s)', overlaying: 'y', side: 'right', rangemode: 'tozero', showgrid: false, automargin: true }
         },
-        series: (metrics, labels, series) => Object.keys(series)
+        series: Object.keys(series)
             .filter(key => key.startsWith('toolhead:') && (key.includes('accel') || key.includes('velocity')))
             .map(key => {
                 const name = key.slice(9);
                 return {
-                    ...fromSeries(series[key]),
+                    source: key,
                     name,
                     yaxis: name.includes('accel') ? 'y1' : 'y2',
                     // Show the main limits; the rest are a legend click away
                     visible: name === 'max_accel' || name === 'max_velocity' ? true : 'legendonly'
                 };
             })
-    },
-    PRESSURE_ADVANCE: (extruder) => ({
-        title: `Pressure advance: ${extruder}`,
-        layout: {
-            yaxis: { title: 'Pressure advance (s)', rangemode: 'tozero', automargin: true },
-            yaxis2: { title: 'Smooth time (s)', overlaying: 'y', side: 'right', rangemode: 'tozero', showgrid: false, automargin: true }
-        },
-        series: (metrics, labels, series) => [
-            { ...fromSeries(series[`${extruder}:pressure_advance`]), name: 'Pressure advance', yaxis: 'y1', line: { color: 'orange' } },
-            { ...fromSeries(series[`${extruder}:pressure_advance_smooth_time`]), name: 'Smooth time', yaxis: 'y2', line: { color: 'gray', dash: 'dash' } }
-        ]
-    }),
-    TEMP_SENSOR: (sensor) => ({
-        title: `Temperature of Sensor: ${sensor}`,
-        layout: { yaxis: { title: 'Temperature (°C)', tickformat: ',.2r', automargin: true } },
-        series: (metrics) => [
-            { y: metrics[`${sensor}:temp`], name: `${sensor} Temp`, line: { color: 'purple' } }
-        ]
-    }),
-    FREQUENCIES: {
+    });
+
+    const extruders = Object.keys(series).filter(k => k.endsWith(':pressure_advance')).map(k => k.split(':')[0]);
+    for (const extruder of extruders) {
+        specs.push({
+            id: `pa-${extruder}`,
+            title: `Pressure advance: ${extruder}`,
+            layout: {
+                yaxis: { title: 'Pressure advance (s)', rangemode: 'tozero', automargin: true },
+                yaxis2: { title: 'Smooth time (s)', overlaying: 'y', side: 'right', rangemode: 'tozero', showgrid: false, automargin: true }
+            },
+            series: [
+                { source: `${extruder}:pressure_advance`, name: 'Pressure advance', yaxis: 'y1', line: { color: 'orange' } },
+                { source: `${extruder}:pressure_advance_smooth_time`, name: 'Smooth time', yaxis: 'y2', line: { color: 'gray', dash: 'dash' } }
+            ]
+        });
+    }
+
+    for (const sensor of devices.temp_sensors) {
+        specs.push({
+            id: `sensor-${sensor}`,
+            title: `Temperature of Sensor: ${sensor}`,
+            layout: { yaxis: { title: 'Temperature (°C)', tickformat: ',.2r', automargin: true } },
+            series: [{ source: `${sensor}:temp`, name: `${sensor} Temp`, line: { color: 'purple' } }]
+        });
+    }
+
+    specs.push({
+        id: 'freq',
         title: 'MCU frequencies',
         layout: {
             yaxis: { title: 'Microsecond deviation', tickformat: ',.2r', automargin: true },
             yaxis2: { title: 'Clock resync offset (µs)', overlaying: 'y', side: 'right', showgrid: false, automargin: true }
         },
-        series: (metrics, labels, series) => [
+        series: [
             ...Object.keys(metrics)
                 .filter(k => k.endsWith('_deviation'))
-                .map(key => ({ y: metrics[key], name: labels[key] || key, mode: 'markers' })),
+                .map(key => ({ source: key, name: labels[key] || key, mode: 'markers' })),
             ...Object.keys(series)
                 .filter(k => k.endsWith(':clock_reset'))
-                .map(key => ({ ...fromSeries(series[key]), name: `${key.split(':')[0]} clock resync`, yaxis: 'y2', marker: { symbol: 'x', size: 9 } }))
+                .map(key => ({ source: key, name: `${key.split(':')[0]} clock resync`, yaxis: 'y2', marker: { symbol: 'x', size: 9 } }))
         ]
-    },
-    CAN_BUS: (can) => ({
-        title: `CAN Bus State: ${can}`,
-        layout: {
-            yaxis: { title: 'Error Count', rangemode: 'tozero', tickformat: ',.2r', automargin: true },
-            yaxis2: { title: 'Bus state', overlaying: 'y', side: 'right', showgrid: false, range: [-0.2, 3.2], autorange: false,
-                tickmode: 'array', tickvals: [0, 1, 2, 3], ticktext: ['active', 'warn', 'passive', 'off'], automargin: true }
-        },
-        series: (metrics) => [
-            { y: metrics[`${can}:rx_error`], name: 'RX Errors', line: { shape: 'hv' } },
-            { y: metrics[`${can}:tx_error`], name: 'TX Errors', line: { shape: 'hv' } },
-            { y: metrics[`${can}:tx_retries`], name: 'TX Retries', line: { shape: 'hv' } },
-            { y: metrics[`${can}:bus_state`], name: 'Bus state', yaxis: 'y2', line: { shape: 'hv', color: 'gray', dash: 'dot' } }
-        ]
-    }),
-    ADVANCED_MCU: (mcu, metric) => ({
-        title: `MCU ${metric} - ${mcu}`,
-        layout: { yaxis: { title: metric, tickformat: ',.2r', automargin: true } },
-        series: (metrics) => [{ y: metrics[`${mcu}:${metric}`], name: `${metric} - ${mcu}`, line: { color: 'blue' } }]
-    })
-};
+    });
+
+    for (const can of devices.can) {
+        specs.push({
+            id: `can-${can}`,
+            title: `CAN Bus State: ${can}`,
+            layout: {
+                yaxis: { title: 'Error Count', rangemode: 'tozero', tickformat: ',.2r', automargin: true },
+                yaxis2: { title: 'Bus state', overlaying: 'y', side: 'right', showgrid: false, range: [-0.2, 3.2], autorange: false,
+                    tickmode: 'array', tickvals: [0, 1, 2, 3], ticktext: ['active', 'warn', 'passive', 'off'], automargin: true }
+            },
+            series: [
+                { source: `${can}:rx_error`, name: 'RX Errors', line: { shape: 'hv' } },
+                { source: `${can}:tx_error`, name: 'TX Errors', line: { shape: 'hv' } },
+                { source: `${can}:tx_retries`, name: 'TX Retries', line: { shape: 'hv' } },
+                { source: `${can}:bus_state`, name: 'Bus state', yaxis: 'y2', line: { shape: 'hv', color: 'gray', dash: 'dot' } }
+            ]
+        });
+    }
+
+    for (const mcu of devices.mcu) {
+        for (const metric of ['srtt', 'rttvar', 'rto', 'ready_bytes', 'bytes_retransmit', 'bytes_invalid']) {
+            specs.push({
+                id: `adv-${mcu}-${metric}`,
+                title: `MCU ${metric} - ${mcu}`,
+                layout: { yaxis: { title: metric, tickformat: ',.2r', automargin: true } },
+                series: [{ source: `${mcu}:${metric}`, name: `${metric} - ${mcu}`, line: { color: 'blue' } }]
+            });
+        }
+    }
+    return specs;
+}
+
+/**
+ * A spec's series as trace specs carrying their data: Stats columns as `y`
+ * aligned to logData.time, step/point series with their own time axis.
+ */
+function resolveSeries(spec, logData) {
+    return spec.series.map(({ source, scale, ...trace }) => {
+        const scaled = (values) => scale ? values.map(v => v * scale) : values;
+        const column = logData.metrics[source];
+        if (column) return { ...trace, y: scaled(column) };
+        const s = logData.series[source];
+        if (s) return { ...trace, y: scaled(s.y), time: s.time, lines: s.line, kind: s.kind, text: s.text };
+        return { ...trace, y: null };
+    });
+}
 
 /**
  * Whether a trace spec has anything to draw in the view.
@@ -599,33 +646,18 @@ function specHasData(spec, view) {
     return spec.kind === 'step' && i0 > 0 && spec.y[i0 - 1] === spec.y[i0 - 1];
 }
 
-function buildChartDefinitions(logData, view) {
-    const { metrics, labels, series } = logData;
-    const { devices } = view;
-    const templates = [];
-    const extruders = Object.keys(series).filter(k => k.endsWith(':pressure_advance')).map(k => k.split(':')[0]);
-
-    templates.push(['sysload', CHART_TEMPLATES.SYSTEM_LOAD]);
-    for (const mcu of devices.mcu) templates.push([`mcu-${mcu}`, CHART_TEMPLATES.MCU_PERFORMANCE(mcu)]);
-    for (const heater of devices.heaters) templates.push([`heater-${heater}`, CHART_TEMPLATES.TEMPERATURE(heater)]);
-    templates.push(['toolhead-limits', CHART_TEMPLATES.TOOLHEAD_LIMITS]);
-    for (const extruder of extruders) templates.push([`pa-${extruder}`, CHART_TEMPLATES.PRESSURE_ADVANCE(extruder)]);
-    for (const sensor of devices.temp_sensors) templates.push([`sensor-${sensor}`, CHART_TEMPLATES.TEMP_SENSOR(sensor)]);
-    templates.push(['freq', CHART_TEMPLATES.FREQUENCIES]);
-    for (const can of devices.can) templates.push([`can-${can}`, CHART_TEMPLATES.CAN_BUS(can)]);
-    const advancedMetrics = ['srtt', 'rttvar', 'rto', 'ready_bytes', 'bytes_retransmit', 'bytes_invalid'];
-    for (const mcu of devices.mcu) {
-        for (const metric of advancedMetrics) templates.push([`adv-${mcu}-${metric}`, CHART_TEMPLATES.ADVANCED_MCU(mcu, metric)]);
-    }
-
-    const definitions = [];
-    for (const [key, template] of templates) {
-        const chartSeries = template.series(metrics, labels, series).filter(spec => specHasData(spec, view));
+/**
+ * Charts with data in the view, from specs whose series are already resolved.
+ */
+function chartsForView(resolved, view) {
+    const charts = [];
+    for (const { spec, series } of resolved) {
+        const withData = series.filter(trace => specHasData(trace, view));
         // Marker-only charts (e.g. just heater events) aren't worth a chart
-        if (!chartSeries.some(spec => spec.kind !== 'point')) continue;
-        definitions.push({ key, title: template.title, layout: template.layout, series: chartSeries });
+        if (!withData.some(trace => trace.kind !== 'point')) continue;
+        charts.push({ key: spec.id, title: spec.title, layout: spec.layout, series: withData });
     }
-    return definitions;
+    return charts;
 }
 
 /**
@@ -764,7 +796,8 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
   const view = useMemo(() => getView(logData, selectedSession), [logData, selectedSession]);
   const data = useMemo(() => ({ time: logData.time, line: logData.line }), [logData]);
   const markers = useMemo(() => createEventMarkers(view, theme, { showIdle, showPrints }), [view, theme, showIdle, showPrints]);
-  const charts = useMemo(() => view.timeRange ? buildChartDefinitions(logData, view) : [], [logData, view]);
+  const resolved = useMemo(() => builtinChartSpecs(logData).map(spec => ({ spec, series: resolveSeries(spec, logData) })), [logData]);
+  const charts = useMemo(() => view.timeRange ? chartsForView(resolved, view) : [], [resolved, view]);
 
   // Start bounded to the data (plus nearby event markers) rather than letting
   // Plotly autorange over every shape and annotation.
