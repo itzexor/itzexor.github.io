@@ -87,9 +87,32 @@ function normalizeAxis(axis) {
 /**
  * Plotly can't resolve CSS variables, so the theme colors from style.css are mirrored here.
  */
+/*
+ * Idle (gray) vs print (blue) bands were picked by composited OKLab
+ * distance under simulated protan/deutan/tritan vision: blue is the hue
+ * that stays apart from gray for all three. Print bands also get edge lines
+ * and labels, so color isn't the only cue.
+ */
 const PLOT_COLORS = {
-    light: { text: '#212121', grid: 'rgba(0, 0, 0, 0.1)', zeroline: 'rgba(0, 0, 0, 0.25)', primary: '#0288d1' },
-    dark: { text: '#f5f5f5', grid: 'rgba(255, 255, 255, 0.3)', zeroline: 'rgba(255, 255, 255, 0.45)', primary: '#4fc3f7' }
+    light: {
+        text: '#212121', mutedText: '#52514e', grid: 'rgba(0, 0, 0, 0.1)', zeroline: 'rgba(0, 0, 0, 0.25)', primary: '#0288d1',
+        idleBand: 'rgba(0, 0, 0, 0.06)', printBand: 'rgba(42, 120, 214, 0.22)', printEdge: 'rgba(42, 120, 214, 0.6)',
+        events: { start: '#4caf50', shutdown: '#c62828', estop: '#d50000', implicit: '#ff9800', mcu: '#8e24aa' }
+    },
+    dark: {
+        text: '#f5f5f5', mutedText: '#c3c2b7', grid: 'rgba(255, 255, 255, 0.3)', zeroline: 'rgba(255, 255, 255, 0.45)', primary: '#4fc3f7',
+        idleBand: 'rgba(255, 255, 255, 0.06)', printBand: 'rgba(57, 135, 229, 0.24)', printEdge: 'rgba(57, 135, 229, 0.7)',
+        events: { start: '#4caf50', shutdown: '#ef5350', estop: '#ff5252', implicit: '#ff9800', mcu: '#ce93d8' }
+    }
+};
+
+// Event line style per type; the shading key draws the same lines
+const EVENT_LINES = {
+    start: { label: 'Start or log rollover', dash: 'dot', width: 1.5 },
+    shutdown: { label: 'Shutdown', dash: 'dot', width: 1.5 },
+    estop: { label: 'E-STOP', dash: 'solid', width: 2.5 },
+    implicit: { label: 'Post-shutdown start', dash: 'dot', width: 1.5 },
+    mcu: { label: 'MCU failure', dash: 'dot', width: 1.5 }
 };
 
 const PLOT_CONFIG = { responsive: false, displayModeBar: true, displaylogo: false, doubleClick: false, modeBarButtonsToRemove: ['lasso2d', 'select2d'] };
@@ -387,31 +410,31 @@ function formatTime(ms) {
  */
 function createEventMarkers(view, theme, { showIdle, showPrints }) {
     const shapes = [], annotations = [];
-    const dark = theme === 'dark';
+    const palette = PLOT_COLORS[theme] || PLOT_COLORS.light;
 
     if (showIdle) {
-        const idleColor = dark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(0, 0, 0, 0.06)';
         for (const [start, end] of view.idlePeriods) {
-            shapes.push({ type: 'rect', layer: 'below', x0: start, x1: end, y0: 0, y1: 1, yref: 'paper', fillcolor: idleColor, line: { width: 0 } });
+            shapes.push({ type: 'rect', layer: 'below', x0: start, x1: end, y0: 0, y1: 1, yref: 'paper', fillcolor: palette.idleBand, line: { width: 0 } });
         }
     }
 
     if (showPrints) {
-        const printColor = dark ? 'rgba(102, 187, 106, 0.13)' : 'rgba(76, 175, 80, 0.10)';
-        const labelColor = dark ? '#81c784' : '#2e7d32';
+        const edge = (x) => shapes.push({ type: 'line', layer: 'below', x0: x, x1: x, y0: 0, y1: 1, yref: 'paper', line: { color: palette.printEdge, width: 1 } });
         for (const print of view.prints) {
             // Paused stretches are left unshaded
             let segmentStart = print.start;
             for (const [pauseStart, pauseEnd] of [...print.pauses, [print.end, print.end]]) {
                 if (pauseStart > segmentStart) {
-                    shapes.push({ type: 'rect', layer: 'below', x0: segmentStart, x1: pauseStart, y0: 0, y1: 1, yref: 'paper', fillcolor: printColor, line: { width: 0 } });
+                    shapes.push({ type: 'rect', layer: 'below', x0: segmentStart, x1: pauseStart, y0: 0, y1: 1, yref: 'paper', fillcolor: palette.printBand, line: { width: 0 } });
+                    edge(segmentStart);
+                    edge(pauseStart);
                 }
                 segmentStart = pauseEnd;
             }
             const outcome = PRINT_OUTCOMES[print.outcome] || { icon: '', label: print.outcome };
             annotations.push({
                 x: print.start, y: 0, yref: 'paper', xanchor: 'left', yanchor: 'bottom', showarrow: false,
-                text: `Print ${print.id} ${outcome.icon}`, font: { color: labelColor, size: 10 },
+                text: `Print ${print.id} ${outcome.icon}`, font: { color: palette.mutedText, size: 10 },
                 hovertext: `Print ${print.id}: ${formatDuration(print.end - print.start)}, ${outcome.label}` +
                     (print.pauses.length ? `, paused ${print.pauses.length}×` : ''),
                 bgcolor: 'rgba(0,0,0,0)'
@@ -419,13 +442,6 @@ function createEventMarkers(view, theme, { showIdle, showPrints }) {
         }
     }
 
-    const colors = {
-        start: '#4caf50',
-        shutdown: dark ? '#ef5350' : '#c62828',
-        estop: dark ? '#ff5252' : '#d50000',
-        implicit: '#ff9800',
-        mcu: dark ? '#ce93d8' : '#8e24aa'
-    };
     const sorted = [...view.events].sort((a, b) => a.time - b.time);
     // MCU failures come in bursts (EOF, timeout, disconnect); draw one line per burst
     const grouped = [];
@@ -440,6 +456,8 @@ function createEventMarkers(view, theme, { showIdle, showPrints }) {
         grouped.push({ ...event, texts: [event.text] });
     }
 
+    // Line types actually drawn, for the shading key
+    const eventTypes = new Set();
     for (const event of grouped) {
         let label, hoverText;
         if (event.type === 'shutdown') {
@@ -459,10 +477,11 @@ function createEventMarkers(view, theme, { showIdle, showPrints }) {
             label = event.text.startsWith('Log Rollover') ? 'Log rollover' : 'Start/Restart';
             hoverText = event.text;
         }
-        const color = colors[event.type] || colors.start;
+        const color = palette.events[event.type] || palette.events.start;
         // Emergency stops get a solid, heavier line so they stand out from ordinary shutdowns
-        const line = event.type === 'estop' ? { color, width: 2.5 } : { color, width: 1.5, dash: 'dot' };
-        shapes.push({ type: 'line', x0: event.time, x1: event.time, y0: 0, y1: 1, yref: 'paper', line });
+        const style = EVENT_LINES[event.type] || EVENT_LINES.start;
+        shapes.push({ type: 'line', x0: event.time, x1: event.time, y0: 0, y1: 1, yref: 'paper', line: { color, width: style.width, dash: style.dash } });
+        eventTypes.add(event.type);
         annotations.push({
             x: event.time, y: 1, yref: 'paper', yanchor: 'top', xanchor: 'center', showarrow: false,
             // MCU failures sit next to the shutdown they cause; keep their label on a second row
@@ -470,7 +489,7 @@ function createEventMarkers(view, theme, { showIdle, showPrints }) {
             text: label, font: { color, size: 10 }, hovertext: hoverText, bgcolor: 'rgba(0,0,0,0)'
         });
     }
-    return { shapes, annotations };
+    return { shapes, annotations, eventTypes: [...eventTypes] };
 };
 
 /**
@@ -710,9 +729,39 @@ function getView(logData, selection) {
 }
 
 /**
+ * Key for the chart backgrounds and event lines. The two shading entries
+ * double as their on/off toggles.
+ */
+const ShadingKey = ({ markers, theme, showIdle, onShowIdleToggle, showPrints, onShowPrintsToggle }) => {
+    const palette = PLOT_COLORS[theme] || PLOT_COLORS.light;
+    const eventTypes = Object.keys(EVENT_LINES).filter(type => markers.eventTypes.includes(type));
+    return (
+        <div className="shading-key">
+            <label className="key-item" title="Gaps of a minute or more with no Stats output (klippy only logs Stats while a heater or motion is active)">
+                <input type="checkbox" checked={showIdle} onChange={onShowIdleToggle} />
+                <span className="key-swatch" style={{ backgroundColor: palette.idleBand }}></span>
+                Idle (no Stats ≥ {LOGIC_CONSTANTS.IDLE_GAP} s)
+            </label>
+            <label className="key-item" title="virtual_sdcard print jobs; pauses are left unshaded">
+                <input type="checkbox" checked={showPrints} onChange={onShowPrintsToggle} />
+                <span className="key-swatch" style={{ backgroundColor: palette.printBand, borderLeft: `1px solid ${palette.printEdge}`, borderRight: `1px solid ${palette.printEdge}` }}></span>
+                Print
+            </label>
+            {eventTypes.length > 0 && <span className="key-divider"></span>}
+            {eventTypes.map(type => (
+                <span key={type} className="key-item">
+                    <span className="key-line" style={{ borderLeft: `${EVENT_LINES[type].width >= 2 ? 3 : 2}px ${EVENT_LINES[type].dash === 'solid' ? 'solid' : 'dotted'} ${palette.events[type]}` }}></span>
+                    {EVENT_LINES[type].label}
+                </span>
+            ))}
+        </div>
+    );
+};
+
+/**
  * Session Dropdown
  */
-const ControlsBar = ({ filename, logData, selectedSession, onSessionChange, syncZoom, onSyncZoomToggle, showIdle, onShowIdleToggle, showPrints, onShowPrintsToggle }) => {
+const ControlsBar = ({ filename, logData, selectedSession, onSessionChange, syncZoom, onSyncZoomToggle }) => {
     if (!filename) return null;
     const { sessions, prints, meta, info } = logData;
     const software = [meta.app, meta.version].filter(Boolean).join(' ');
@@ -749,14 +798,6 @@ const ControlsBar = ({ filename, logData, selectedSession, onSessionChange, sync
             <div className="sync-zoom-toggle">
                 <label htmlFor="sync-zoom-checkbox">Sync Zoom</label>
                 <input type="checkbox" id="sync-zoom-checkbox" checked={syncZoom} onChange={onSyncZoomToggle} />
-            </div>
-            <div className="sync-zoom-toggle" title="Shade gaps of a minute or more with no Stats output (klippy only logs Stats while a heater or motion is active)">
-                <label htmlFor="idle-checkbox">Shade Idle</label>
-                <input type="checkbox" id="idle-checkbox" checked={showIdle} onChange={onShowIdleToggle} />
-            </div>
-            <div className="sync-zoom-toggle" title="Shade virtual_sdcard print jobs (pauses are left unshaded)">
-                <label htmlFor="prints-checkbox">Shade Prints</label>
-                <input type="checkbox" id="prints-checkbox" checked={showPrints} onChange={onShowPrintsToggle} />
             </div>
             <div className="log-meta">
                 {software && <span>{software}</span>}
@@ -993,10 +1034,6 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
         onSessionChange={onSessionChange}
         syncZoom={syncZoom}
         onSyncZoomToggle={onSyncZoomToggle}
-        showIdle={showIdle}
-        onShowIdleToggle={onShowIdleToggle}
-        showPrints={showPrints}
-        onShowPrintsToggle={onShowPrintsToggle}
       />
       {!logData.meta.hasStats && (
           <div className="status-message">
@@ -1013,6 +1050,10 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
               ))}
               {customized && <button className="link-button" onClick={resetLayout}>Reset layout</button>}
           </div>
+      )}
+      {view.timeRange && (
+          <ShadingKey markers={markers} theme={theme} showIdle={showIdle} onShowIdleToggle={onShowIdleToggle}
+              showPrints={showPrints} onShowPrintsToggle={onShowPrintsToggle} />
       )}
       <div className="chart-grid">
           {cards.map(({ chart, half }) => (

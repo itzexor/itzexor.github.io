@@ -433,6 +433,48 @@ main {
     cursor: grab;
 }
 
+.shading-key {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 18px;
+    padding: 8px 14px;
+    border-radius: 8px;
+    background-color: var(--surface-color);
+    border: 1px solid var(--border-color);
+    font-size: 0.85em;
+}
+
+.key-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+label.key-item {
+    cursor: pointer;
+}
+
+.key-swatch {
+    display: inline-block;
+    width: 22px;
+    height: 14px;
+    border-radius: 2px;
+    box-sizing: border-box;
+}
+
+.key-line {
+    display: inline-block;
+    height: 14px;
+    width: 0;
+}
+
+.key-divider {
+    width: 1px;
+    align-self: stretch;
+    background-color: var(--border-color);
+}
+
 .layout-bar {
     display: flex;
     flex-wrap: wrap;
