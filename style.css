@@ -37,50 +37,49 @@ body {
         Ubuntu, Cantarell, 'Open Sans', 'Helvetica Neue', sans-serif;
     margin: 0;
     padding: 0;
-    overflow-x: hidden;
+    overflow: hidden;
     transition: background-color 0.3s, color 0.3s;
 }
 
 /* =============== LAYOUT STRUCTURE =============== */
+/* The page itself never scrolls: it fits the window, and the tab panel (or the
+   log inside it) scrolls instead */
 .app-container {
-    width: 98vw;
-    max-width: none;
-    margin: 0 auto;
-    padding: 0 1vw;
+    width: 100%;
+    height: 100vh;
+    height: 100dvh;
+    padding: 0 14px 14px;
     box-sizing: border-box;
-    min-height: 100vh;
     display: flex;
     flex-direction: column;
 }
 
 main {
-    flex-grow: 1;
+    flex: 1 1 auto;
+    min-height: 0;
     display: flex;
     flex-direction: column;
+    overflow: auto;
 }
 
+/* One row: title | tabs ........ file, theme, GitHub */
 .app-header {
-    width: 100%;
+    flex: 0 0 auto;
     display: flex;
-    flex-direction: column;
+    flex-wrap: wrap;
     align-items: center;
-    padding: 15px 0;
-    margin-bottom: 10px;
+    gap: 0 18px;
+    margin-bottom: 12px;
     border-bottom: 1px solid var(--border-color);
-    text-align: center;
-    position: relative;
 }
 
-.header-content h1 {
+.app-title {
     color: var(--primary-color);
-    margin: 0 0 8px 0;
-    font-size: 2em;
-}
-
-.header-content p {
     margin: 0;
-    font-size: 1em;
-    opacity: 0.9;
+    padding: 9px 0;
+    font-size: 1.1em;
+    font-weight: 600;
+    white-space: nowrap;
 }
 
 .dashboard {
@@ -88,7 +87,6 @@ main {
     display: flex;
     flex-direction: column;
     gap: 15px;
-    margin-top: 15px;
 }
 
 /* =============== COMPONENT STYLES =============== */
@@ -173,6 +171,26 @@ main {
     color: var(--secondary-color);
 }
 
+/* Explanatory note: normal text on an amber-tinted card, code set off as chips */
+.notice {
+    padding: 12px 16px;
+    border: 1px solid var(--border-color);
+    border-left: 4px solid var(--secondary-color);
+    border-radius: 8px;
+    background-color: rgba(251, 192, 45, 0.1);
+    line-height: 1.7;
+}
+
+.notice code {
+    padding: 2px 6px;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    background-color: var(--bg-color);
+    font-family: 'Courier New', Courier, monospace;
+    font-size: 0.9em;
+    white-space: nowrap;
+}
+
 .error-message {
     color: var(--error-text);
     background-color: var(--error-bg);
@@ -181,23 +199,17 @@ main {
 
 /* Theme Switcher & Header Controls */
 .header-controls {
-    position: absolute;
-    top: 15px;
-    right: 15px;
+    margin-left: auto;
+    padding: 6px 0;
     display: flex;
     align-items: center;
     gap: 16px;
-    z-index: 10;
 }
 
-.github-link svg {
-    display: block;
-    fill: var(--text-color);
-    transition: fill 0.2s ease-in-out;
-}
-
-.github-link:hover svg {
-    fill: var(--primary-color);
+.theme-switcher {
+    display: flex;
+    align-items: center;
+    gap: 4px;
 }
 
 .theme-switcher .switch {
@@ -256,7 +268,6 @@ main {
     padding: 12px 20px;
     border-radius: 8px;
     border: 1px solid var(--border-color);
-    margin-bottom: 20px;
     box-shadow: 0 2px 5px rgba(0,0,0,0.05);
 }
 
@@ -280,7 +291,7 @@ main {
     display: flex;
     flex-wrap: wrap;
     gap: 6px 16px;
-    width: 100%;
+    flex: 1 1 auto;
     font-size: 0.85em;
     opacity: 0.8;
 }
@@ -289,7 +300,7 @@ main {
     color: var(--error-text);
 }
 
-.file-session-container label {
+.session-selector label {
     font-weight: 500;
     color: var(--primary-color);
 }
@@ -383,6 +394,25 @@ main {
 }
 
 /* Plotly Chart Wrapper & Container */
+/* The dashboard fills the panel: its controls stay put and only the charts scroll */
+.tab-content > .dashboard {
+    flex: 1 1 auto;
+    min-height: 0;
+}
+
+.dashboard > * {
+    flex: 0 0 auto;
+}
+
+.dashboard > .chart-grid {
+    flex: 1 1 auto;
+    min-height: 200px;
+    overflow-y: auto;
+    align-content: start;
+    /* Room for the cards' shadows and drop-edge markers inside the scroll box */
+    padding: 4px 8px 10px 4px;
+}
+
 .chart-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -464,15 +494,15 @@ main {
     cursor: grab;
 }
 
+/* Chart legend: the second row of the controls bar */
 .shading-key {
+    flex: 1 1 100%;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 6px 18px;
-    padding: 8px 14px;
-    border-radius: 8px;
-    background-color: var(--surface-color);
-    border: 1px solid var(--border-color);
+    padding-top: 10px;
+    border-top: 1px solid var(--border-color);
     font-size: 0.85em;
 }
 
@@ -525,83 +555,78 @@ label.key-item {
 }
 
 .plotly-chart-container {
-    height: 350px;
+    height: 368px;
     width: 100%;
     position: relative;
+    /* Off-screen charts keep their old size until redrawn; don't let them widen the panel */
+    overflow: hidden;
 }
 
 
 /* =============== TABS & LOG VIEWER =============== */
-.tab-container {
-    margin-top: 20px;
-    display: flex;
-    flex-direction: column;
-    flex-grow: 1;
-}
-
+/* Tabs sit in the header, set off from the title by a divider */
 .tab-navigation {
+    align-self: stretch;
     display: flex;
-    border-bottom: 1px solid var(--border-color);
+    padding-left: 12px;
+    border-left: 1px solid var(--border-color);
+    /* Active underline overlaps the header's bottom border */
+    margin-bottom: -1px;
 }
 
 .tab-navigation button {
-    padding: 10px 20px;
+    padding: 0 16px;
+    min-height: 40px;
     cursor: pointer;
     border: none;
     background-color: transparent;
     color: var(--text-color);
     opacity: 0.7;
+    border-top: 3px solid transparent;
     border-bottom: 3px solid transparent;
-    font-size: 1em;
+    font: inherit;
+    font-size: 0.95em;
+    white-space: nowrap;
+}
+
+.tab-navigation button:hover {
+    opacity: 1;
 }
 
 .tab-navigation button.active {
     opacity: 1;
-    border-bottom: 3px solid var(--primary-color);
+    color: var(--primary-color);
+    border-bottom-color: var(--primary-color);
     font-weight: 600;
 }
 
 .tab-content {
-    flex-grow: 1;
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
     background-color: var(--surface-color);
     border: 1px solid var(--border-color);
-    border-top: none;
-    border-radius: 0 0 8px 8px;
+    border-radius: 8px;
     padding: 15px;
+    box-sizing: border-box;
     position: relative;
-    overflow-y: auto;
+    overflow: auto;
 }
 
-/* Log Explorer: toolbar, virtualized rows, detail pane */
-.log-explorer {
+/* Pages taller than the panel scroll inside it instead of being squeezed */
+.tab-content > * {
+    flex: 0 0 auto;
+}
+
+/* Log Explorer: toolbar, virtualized rows, detail pane. It fills the panel so
+   only the log area scrolls */
+.tab-content > .log-explorer {
     display: flex;
     flex-direction: column;
     gap: 10px;
     flex: 1 1 auto;
     min-height: 0;
-}
-
-/* While the Log Explorer is open the page fits the window, so only the log
-   scrolls: every level down to the log area passes on the remaining height */
-.app-container.fill-viewport {
-    height: 100vh;
-    height: 100dvh;
-    min-height: 0;
-}
-
-.fill-viewport main,
-.fill-viewport .tab-container {
-    flex: 1 1 auto;
-    min-height: 0;
-}
-
-.fill-viewport .tab-content {
-    flex: 1 1 auto;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    /* Windows too short for everything scroll here rather than clipping */
-    overflow: auto;
 }
 
 .explorer-toolbar {
@@ -670,19 +695,21 @@ label.key-item {
     position: relative;
     flex: 1 1 auto;
     min-height: 140px;
-    overflow-y: auto;
-    overflow-x: hidden;
+    overflow: auto;
     border: 1px solid var(--border-color);
     border-radius: 6px;
     font-family: 'Courier New', Courier, monospace;
     font-size: 0.85em;
 }
 
+/* As wide as the longest line seen so far (set inline), at least the viewport */
 .log-spacer {
     position: relative;
+    min-width: 100%;
 }
 
 .log-row {
+    --row-tint: transparent;
     position: absolute;
     left: 0;
     right: 0;
@@ -691,10 +718,11 @@ label.key-item {
     display: flex;
     white-space: pre;
     cursor: pointer;
+    background-color: var(--row-tint);
 }
 
 .log-row:hover {
-    background-color: rgba(var(--primary-color-rgb), 0.06);
+    --row-tint: rgba(var(--primary-color-rgb), 0.06);
 }
 
 .log-row.stats {
@@ -702,37 +730,48 @@ label.key-item {
 }
 
 .log-row.target {
-    background-color: rgba(var(--primary-color-rgb), 0.15);
+    --row-tint: rgba(var(--primary-color-rgb), 0.15);
 }
 
 .log-row.selected {
-    box-shadow: inset 3px 0 0 var(--primary-color);
     opacity: 1;
 }
 
 .log-row.current-match {
-    background-color: rgba(251, 192, 45, 0.25);
+    --row-tint: rgba(251, 192, 45, 0.25);
+}
+
+/* Line number and time stay put while the text scrolls sideways under them;
+   opaque, but tinted like the rest of the row */
+.log-row-gutter {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    flex: 0 0 136px;
+    display: flex;
+    background: linear-gradient(var(--row-tint), var(--row-tint)), var(--surface-color);
+    user-select: none;
+}
+
+.log-row.selected .log-row-gutter {
+    box-shadow: inset 3px 0 0 var(--primary-color);
 }
 
 .log-row-number {
     flex: 0 0 64px;
+    box-sizing: border-box;
     padding-right: 10px;
     text-align: right;
     opacity: 0.5;
-    user-select: none;
 }
 
 .log-row-time {
     flex: 0 0 72px;
     opacity: 0.5;
-    user-select: none;
 }
 
 .log-row-text {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    flex: 0 0 auto;
 }
 
 .log-explorer mark {
@@ -798,23 +837,12 @@ label.key-item {
 
 /* =============== RESPONSIVE DESIGN =============== */
 @media (max-width: 767px) {
-    .app-header {
-        padding: 10px 0;
-    }
-
-    .header-content h1 {
-        font-size: 1.7em;
-    }
-
-    .header-content p {
-        font-size: 0.92em;
-    }
-
-    .header-controls {
-        position: static;
-        margin-top: 12px;
-        justify-content: center;
-        width: 100%;
+    .tab-navigation {
+        order: 3;
+        flex: 1 1 100%;
+        padding-left: 0;
+        border-left: none;
+        overflow-x: auto;
     }
 }
 
@@ -823,7 +851,6 @@ label.key-item {
     display: flex;
     flex-direction: column;
     gap: 15px;
-    margin-top: 15px;
 }
 
 .log-info section {

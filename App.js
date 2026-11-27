@@ -152,7 +152,7 @@ function getBaseLayout(theme) {
     const colors = PLOT_COLORS[theme] || PLOT_COLORS.light;
     return {
         // Start the title clear of the card's toolbar (drag handle, width, hide)
-        title: { text: '', font: { color: colors.text, size: 16 }, xref: 'container', x: 0, xanchor: 'left', pad: { l: 70 } },
+        title: { text: '', font: { color: colors.text, size: 16 }, xref: 'container', x: 0, xanchor: 'left', yref: 'container', y: 1, yanchor: 'top', pad: { l: 70, t: 12 } },
         paper_bgcolor: 'rgba(0,0,0,0)',
         plot_bgcolor: 'rgba(0,0,0,0)',
         font: { color: colors.text, size: 12 },
@@ -161,7 +161,8 @@ function getBaseLayout(theme) {
             showspikes: true, spikemode: 'across', spikesnap: 'hovered data', spikethickness: 1, spikedash: 'solid', spikecolor: colors.zeroline },
         yaxis: { title: { text: '', font: { size: 14 }, standoff: 10 }, gridcolor: colors.grid, zerolinecolor: colors.zeroline, gridwidth: 0.5, griddash: 'dot', tickfont: { size: 12 }, titlefont: { size: 14 }, tickformat: ',.2r', automargin: true },
         yaxis2: { title: { text: '', font: { size: 14 }, standoff: 10 }, overlaying: 'y', side: 'right', tickfont: { size: 12 }, titlefont: { size: 14 }, showgrid: false, tickmode: 'sync', tickformat: ',.2r', automargin: true },
-        margin: { t: 50, b: 80, l: 70, r: 70 },
+        // The top margin holds the title, then two rows of marker labels
+        margin: { t: 68, b: 80, l: 70, r: 70 },
         hovermode: 'x unified',
         hoverlabel: { bgcolor: theme === 'dark' ? 'rgba(40, 40, 40, 0.95)' : 'rgba(255, 255, 255, 0.95)', bordercolor: colors.primary, font: { color: theme === 'dark' ? '#ffffff' : '#212121', size: 12 } }
     };
@@ -341,7 +342,9 @@ const PlotlyChart = React.memo(({ chart, theme, markers, data, view, range, sync
     handlers.current = { syncZoom, onRangeChange, onPointClick };
 
     useEffect(() => {
-        const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting), { rootMargin: '300px 0px' });
+        // The chart grid scrolls, not the page, so the pre-draw margin has to grow that box
+        const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting),
+            { root: chartRef.current.closest('.chart-grid'), rootMargin: '300px 0px' });
         observer.observe(chartRef.current);
         return () => observer.disconnect();
     }, []);
@@ -486,9 +489,15 @@ function formatTime(ms) {
 /**
  * Background shading (idle gaps, prints) and event lines for every chart.
  */
+// How far marker lines rise above the plot area, and the height of one row of labels there (px)
+const MARKER_STUB = 6;
+const MARKER_LABEL_ROW = 13;
+
 function createEventMarkers(view, theme, { showIdle, showPrints }) {
     const shapes = [], annotations = [];
     const palette = PLOT_COLORS[theme] || PLOT_COLORS.light;
+    // Marker lines poke out above the plot area and carry their label there, clear of the data
+    const stub = (x, height, line) => shapes.push({ type: 'line', x0: x, x1: x, yref: 'paper', ysizemode: 'pixel', yanchor: 1, y0: 0, y1: height, line });
 
     if (showIdle) {
         for (const [start, end] of view.idlePeriods) {
@@ -510,8 +519,9 @@ function createEventMarkers(view, theme, { showIdle, showPrints }) {
                 segmentStart = pauseEnd;
             }
             const outcome = PRINT_OUTCOMES[print.outcome] || { icon: '', label: print.outcome };
+            stub(print.start, MARKER_STUB + MARKER_LABEL_ROW, { color: palette.printEdge, width: 1 });
             annotations.push({
-                x: print.start, y: 0, yref: 'paper', xanchor: 'left', yanchor: 'bottom', showarrow: false,
+                x: print.start, y: 1, yref: 'paper', xanchor: 'left', yanchor: 'bottom', yshift: MARKER_STUB, xshift: 2, showarrow: false,
                 text: `Print ${print.id} ${outcome.icon}`, font: { color: palette.mutedText, size: 10 },
                 hovertext: `Print ${print.id}: ${formatDuration(print.end - print.start)}, ${outcome.label}` +
                     (print.pauses.length ? `, paused ${print.pauses.length}×` : ''),
@@ -560,11 +570,13 @@ function createEventMarkers(view, theme, { showIdle, showPrints }) {
         const style = EVENT_LINES[event.type] || EVENT_LINES.start;
         shapes.push({ type: 'line', x0: event.time, x1: event.time, y0: 0, y1: 1, yref: 'paper', line: { color, width: style.width, dash: style.dash } });
         eventTypes.add(event.type);
+        // MCU failures sit next to the shutdown they cause; keep their label on a second row
+        const rise = MARKER_STUB + (event.type === 'mcu' ? MARKER_LABEL_ROW : 0);
+        stub(event.time, rise, { color, width: style.width, dash: style.dash });
         annotations.push({
-            x: event.time, y: 1, yref: 'paper', yanchor: 'top', xanchor: 'center', showarrow: false,
-            // MCU failures sit next to the shutdown they cause; keep their label on a second row
-            yshift: event.type === 'mcu' ? -14 : 0,
-            text: label, font: { color, size: 10 }, hovertext: hoverText, bgcolor: 'rgba(0,0,0,0)'
+            x: event.time, y: 1, yref: 'paper', yanchor: 'bottom', xanchor: 'center', showarrow: false, yshift: rise,
+            // Opaque (the card colour), so a taller neighbouring line doesn't strike through the text
+            text: label, font: { color, size: 10 }, hovertext: hoverText, bgcolor: theme === 'dark' ? '#2a2a2a' : '#ffffff', borderpad: 0
         });
     }
     return { shapes, annotations, eventTypes: [...eventTypes] };
@@ -839,11 +851,9 @@ const ShadingKey = ({ markers, theme, showIdle, onShowIdleToggle, showPrints, on
 /**
  * Session Dropdown
  */
-const ControlsBar = ({ filename, logData, selectedSession, onSessionChange, syncZoom, onSyncZoomToggle }) => {
+const ControlsBar = ({ filename, logData, selectedSession, onSessionChange, syncZoom, onSyncZoomToggle, children }) => {
     if (!filename) return null;
-    const { sessions, prints, meta, info } = logData;
-    const software = [meta.app, meta.version].filter(Boolean).join(' ');
-    const mismatched = info.mcus.filter(mcu => mcu.versionMismatch);
+    const { sessions, prints, meta } = logData;
     const estops = logData.events.filter(event => event.type === 'estop');
     return (
         <div className="file-session-container">
@@ -873,17 +883,7 @@ const ControlsBar = ({ filename, logData, selectedSession, onSessionChange, sync
                     <span className="single-session-text">(Single session found)</span>
                 )}
             </div>
-            <div className="sync-zoom-toggle">
-                <label htmlFor="sync-zoom-checkbox">Sync Zoom</label>
-                <input type="checkbox" id="sync-zoom-checkbox" checked={syncZoom} onChange={onSyncZoomToggle} />
-            </div>
             <div className="log-meta">
-                {software && <span>{software}</span>}
-                {meta.hasStats && (
-                    <span title={meta.maxBufferSource === 'inferred' ? 'Inferred from buffer_time while printing' : `Based on: ${meta.maxBufferSource}`}>
-                        Host buffer max: {meta.maxBuffer}s
-                    </span>
-                )}
                 {meta.tzOffset !== null && (
                     <span title="Charts show times in your browser's timezone">
                         Printer timezone: UTC{formatUtcOffset(meta.tzOffset)}
@@ -899,12 +899,12 @@ const ControlsBar = ({ filename, logData, selectedSession, onSessionChange, sync
                         ⛔ {estops.length} emergency stop{estops.length > 1 ? 's' : ''}
                     </span>
                 )}
-                {mismatched.length > 0 && (
-                    <span className="log-meta-warning" title={mismatched.map(mcu => `${mcu.name}: ${mcu.versionToken}`).join('\n') + `\nhost: ${meta.version}`}>
-                        ⚠ MCU firmware differs from host: {mismatched.map(mcu => mcu.name).join(', ')}
-                    </span>
-                )}
             </div>
+            <div className="sync-zoom-toggle">
+                <label htmlFor="sync-zoom-checkbox">Sync Zoom</label>
+                <input type="checkbox" id="sync-zoom-checkbox" checked={syncZoom} onChange={onSyncZoomToggle} />
+            </div>
+            {children}
         </div>
     );
 };
@@ -1112,9 +1112,14 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
         onSessionChange={onSessionChange}
         syncZoom={syncZoom}
         onSyncZoomToggle={onSyncZoomToggle}
-      />
+      >
+          {view.timeRange && (
+              <ShadingKey markers={markers} theme={theme} showIdle={showIdle} onShowIdleToggle={onShowIdleToggle}
+                  showPrints={showPrints} onShowPrintsToggle={onShowPrintsToggle} />
+          )}
+      </ControlsBar>
       {!logData.meta.hasStats && (
-          <div className="status-message">
+          <div className="notice">
               This log contains no <code>Stats</code> lines. They are only logged while the printer is active, and Kalico can disable them with <code>log_statistics: False</code> or <code>minimal_logging: True</code> in <code>[danger_options]</code>.
           </div>
       )}
@@ -1128,10 +1133,6 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
               ))}
               {customized && <button className="link-button" onClick={resetLayout}>Reset layout</button>}
           </div>
-      )}
-      {view.timeRange && (
-          <ShadingKey markers={markers} theme={theme} showIdle={showIdle} onShowIdleToggle={onShowIdleToggle}
-              showPrints={showPrints} onShowPrintsToggle={onShowPrintsToggle} />
       )}
       <div className="chart-grid">
           {cards.map(({ chart, half }) => (
@@ -1491,7 +1492,8 @@ const OpenLogButton = ({ onFileLoaded, filename }) => {
             <button className="open-log-button" onClick={() => inputRef.current.click()} title="Open a klippy.log (or drop one anywhere on the page)">
                 📂 Open log
             </button>
-            <input type="file" accept=".log,.txt,text/plain" ref={inputRef} hidden
+            {/* No accept filter: rolled-over logs end in a timestamp (klippy.log.2026-09-22_05-54-29), which no extension list can match */}
+            <input type="file" ref={inputRef} hidden
                 onChange={e => {
                     const file = e.target.files[0];
                     if (file) onFileLoaded(file);
@@ -1571,6 +1573,8 @@ const ThemeSwitcher = ({ theme, toggleTheme }) => (
  * are rendered; their text is fetched from the worker in chunks.
  */
 const LOG_ROW_HEIGHT = 20;
+// Line number + time columns, pinned while the log scrolls sideways (matches .log-row-gutter)
+const LOG_GUTTER_WIDTH = 136;
 const LOG_CHUNK_ROWS = 200;
 const LOG_CHUNK_CACHE = 60;
 // Browsers cap element heights (~17M px in Firefox); taller logs scroll a scaled spacer
@@ -1605,6 +1609,7 @@ const LogExplorer = ({ logData, request, target }) => {
     const [hideStats, setHideStats] = useState(false);
     const [scrollTop, setScrollTop] = useState(0);
     const [viewport, setViewport] = useState(0);
+    const [maxChars, setMaxChars] = useState(0);
     const [cacheVersion, setCacheVersion] = useState(0);
     const [selected, setSelected] = useState(null);
     const [highlightLine, setHighlightLine] = useState(null);
@@ -1667,6 +1672,8 @@ const LogExplorer = ({ logData, request, target }) => {
         setCacheVersion(v => v + 1);
     }, [logData, hideStats]);
 
+    useEffect(() => setMaxChars(0), [logData]);
+
     useEffect(() => {
         const el = containerRef.current;
         const observer = new ResizeObserver(([entry]) => setViewport(entry.contentRect.height));
@@ -1686,6 +1693,9 @@ const LogExplorer = ({ logData, request, target }) => {
             request('lines', { start: chunk * LOG_CHUNK_ROWS, end: (chunk + 1) * LOG_CHUNK_ROWS, hideStats: filter }).then(rows => {
                 pending.current.delete(key);
                 cache.current.set(key, rows);
+                // The horizontal scroll width only ever grows, so it doesn't jump around while scrolling
+                const longest = rows.reduce((max, row) => Math.max(max, row[1].length), 0);
+                setMaxChars(prev => Math.max(prev, longest));
                 // Keep memory bounded: drop the oldest chunks
                 while (cache.current.size > LOG_CHUNK_CACHE) cache.current.delete(cache.current.keys().next().value);
                 setCacheVersion(v => v + 1);
@@ -1789,8 +1799,10 @@ const LogExplorer = ({ logData, request, target }) => {
         rows.push(
             <div key={line} className={classes.join(' ')} style={{ top: scrollTop + row * LOG_ROW_HEIGHT - offset }}
                 onClick={() => setSelected(line)}>
-                <span className="log-row-number">{line + 1}</span>
-                <span className="log-row-time" title={formatTime(timeForLine(line))}>{formatClock(timeForLine(line))}</span>
+                <span className="log-row-gutter">
+                    <span className="log-row-number">{line + 1}</span>
+                    <span className="log-row-time" title={formatTime(timeForLine(line))}>{formatClock(timeForLine(line))}</span>
+                </span>
                 <span className="log-row-text">{data ? highlightMatches(text, needle) : '…'}</span>
             </div>
         );
@@ -1834,7 +1846,7 @@ const LogExplorer = ({ logData, request, target }) => {
                 </form>
             </div>
             <div className="log-scroll" ref={containerRef} onScroll={e => setScrollTop(e.currentTarget.scrollTop)}>
-                <div className="log-spacer" style={{ height: spacerHeight }}>{rows}</div>
+                <div className="log-spacer" style={{ height: spacerHeight, width: `calc(${LOG_GUTTER_WIDTH}px + ${maxChars + 2}ch)` }}>{rows}</div>
             </div>
             {selected !== null && (
                 <div className="log-detail">
@@ -1985,26 +1997,22 @@ const App = () => {
     const currentTab = activeTab === 'config' && !hasConfig ? 'dashboard' : activeTab;
 
     return (
-        <div className={`app-container ${logData && currentTab === 'logExplorer' ? 'fill-viewport' : ''}`}>
+        <div className="app-container">
             <header className="app-header">
-                <div className="header-content">
-                    <h1>Klipper Log Visualizer 📈</h1>
-                    <p>Drop a <code>klippy.log</code> anywhere on the page, or use <strong>Open log</strong>.</p>
-                </div>
+                <h1 className="app-title">Klipper Log Visualizer 📈</h1>
+                {logData && (
+                    <nav className="tab-navigation">
+                        <button onClick={() => window.location.hash = 'dashboard'} className={currentTab === 'dashboard' ? 'active' : ''}>Dashboard</button>
+                        <button onClick={() => window.location.hash = 'logExplorer'} className={currentTab === 'logExplorer' ? 'active' : ''}>Log Explorer</button>
+                        <button onClick={() => window.location.hash = 'logInfo'} className={currentTab === 'logInfo' ? 'active' : ''}>Log Info</button>
+                        {hasConfig && (
+                            <button onClick={() => window.location.hash = 'config'} className={currentTab === 'config' ? 'active' : ''}>Config</button>
+                        )}
+                    </nav>
+                )}
                 <div className="header-controls">
                     <OpenLogButton onFileLoaded={handleFileLoaded} filename={logData ? filename : null} />
                     <ThemeSwitcher theme={theme} toggleTheme={toggleTheme} />
-                    <a
-                        href="https://github.com/Sineos/sineos.github.io/tree/main"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="github-link"
-                        title="View on GitHub"
-                    >
-                        <svg height="24" viewBox="0 0 16 16" version="1.1" width="24" aria-hidden="true">
-                            <path fillRule="evenodd" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path>
-                        </svg>
-                    </a>
                 </div>
             </header>
 
@@ -2020,42 +2028,32 @@ const App = () => {
                 {error && <div className="error-message"><strong>Error:</strong> {error}</div>}
                 
                 {logData && (
-                    <div className="tab-container">
-                        <div className="tab-navigation">
-                            <button onClick={() => window.location.hash = 'dashboard'} className={currentTab === 'dashboard' ? 'active' : ''}>Dashboard</button>
-                            <button onClick={() => window.location.hash = 'logExplorer'} className={currentTab === 'logExplorer' ? 'active' : ''}>Log Explorer</button>
-                            <button onClick={() => window.location.hash = 'logInfo'} className={currentTab === 'logInfo' ? 'active' : ''}>Log Info</button>
-                            {hasConfig && (
-                                <button onClick={() => window.location.hash = 'config'} className={currentTab === 'config' ? 'active' : ''}>Config</button>
-                            )}
-                        </div>
-                        <div className="tab-content">
-                            {currentTab === 'dashboard' && (
-                                <Dashboard
-                                    logData={logData}
-                                    theme={theme}
-                                    filename={filename}
-                                    selectedSession={selectedSession}
-                                    onSessionChange={handleSessionChange}
-                                    syncZoom={syncZoom}
-                                    onSyncZoomToggle={handleSyncZoomToggle}
-                                    showIdle={showIdle}
-                                    onShowIdleToggle={handleShowIdleToggle}
-                                    showPrints={showPrints}
-                                    onShowPrintsToggle={handleShowPrintsToggle}
-                                    onPointClick={handlePointClick}
-                                />
-                            )}
-                            {currentTab === 'config' && hasConfig && (
-                                <ConfigViewer logData={logData} onShowLines={handleShowLines} />
-                            )}
-                            {currentTab === 'logInfo' && (
-                                <LogInfo logData={logData} onShowLines={handleShowLines} onSelectView={handleSelectView} />
-                            )}
-                            {currentTab === 'logExplorer' && (
-                                <LogExplorer logData={logData} request={workerRequest} target={explorerTarget} />
-                            )}
-                        </div>
+                    <div className="tab-content" key={currentTab}>
+                        {currentTab === 'dashboard' && (
+                            <Dashboard
+                                logData={logData}
+                                theme={theme}
+                                filename={filename}
+                                selectedSession={selectedSession}
+                                onSessionChange={handleSessionChange}
+                                syncZoom={syncZoom}
+                                onSyncZoomToggle={handleSyncZoomToggle}
+                                showIdle={showIdle}
+                                onShowIdleToggle={handleShowIdleToggle}
+                                showPrints={showPrints}
+                                onShowPrintsToggle={handleShowPrintsToggle}
+                                onPointClick={handlePointClick}
+                            />
+                        )}
+                        {currentTab === 'config' && hasConfig && (
+                            <ConfigViewer logData={logData} onShowLines={handleShowLines} />
+                        )}
+                        {currentTab === 'logInfo' && (
+                            <LogInfo logData={logData} onShowLines={handleShowLines} onSelectView={handleSelectView} />
+                        )}
+                        {currentTab === 'logExplorer' && (
+                            <LogExplorer logData={logData} request={workerRequest} target={explorerTarget} />
+                        )}
                     </div>
                 )}
             </main>
