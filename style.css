@@ -614,6 +614,11 @@ label.key-item {
     overflow: auto;
 }
 
+/* Tabs stay mounted while another is shown; `display: flex` above would override `hidden` */
+.tab-content[hidden] {
+    display: none;
+}
+
 /* Pages taller than the panel scroll inside it instead of being squeezed */
 .tab-content > * {
     flex: 0 0 auto;

@@ -706,7 +706,8 @@ function buildLogInfo(found, sessionStarts) {
 }
 
 function parseKlipperLog(logContent) {
-    const lines = logContent.split('\n');
+    // Logs that passed through Windows tooling can have CRLF line endings; the plain split is faster for the rest
+    const lines = logContent.includes('\r') ? logContent.split(/\r?\n/) : logContent.split('\n');
     const result = {
         time: null,
         line: null,

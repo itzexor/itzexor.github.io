@@ -359,6 +359,8 @@ const PlotlyChart = React.memo(({ chart, theme, markers, data, view, range, sync
         const observer = new ResizeObserver(([entry]) => {
             const width = Math.round(entry.contentRect.width), height = Math.round(entry.contentRect.height);
             setSize(prev => prev && prev.width === width && prev.height === height ? prev : { width, height });
+            // Hidden with its tab: no mouseleave fires, so the tooltip would still be up on return
+            if (!width) tooltipRef.current.style.display = 'none';
         });
         observer.observe(chartRef.current);
         return () => observer.disconnect();
@@ -1718,7 +1720,8 @@ const LogExplorer = ({ logData, request, target }) => {
 
     // Jumps may need Stats lines shown first; they run once the view has settled
     const jumpTo = (line, { select = true } = {}) => {
-        if (line === undefined || line === null || line < 0) return;
+        // Also rejects NaN, from an empty "Line #" box
+        if (!Number.isInteger(line) || line < 0 || line >= logData.lineCount) return;
         if (hideStats && isStatsLine(line)) setHideStats(false);
         pendingJump.current = { line, select, highlight: true, align: 'center', needsLine: true };
         setCacheVersion(v => v + 1);
@@ -1882,6 +1885,17 @@ const LogExplorer = ({ logData, request, target }) => {
 
 
 /**
+ * One tab's panel. It mounts when first opened and is then only hidden, so
+ * the tab keeps its state (zoom, scroll position, search) while another is shown.
+ */
+const TabPanel = ({ active, children }) => {
+    const [opened, setOpened] = useState(active);
+    if (active && !opened) setOpened(true);
+    if (!active && !opened) return null;
+    return <div className="tab-content" hidden={!active}>{children}</div>;
+};
+
+/**
  * Final App
  */
 const App = () => {
@@ -2028,8 +2042,8 @@ const App = () => {
                 {error && <div className="error-message"><strong>Error:</strong> {error}</div>}
                 
                 {logData && (
-                    <div className="tab-content" key={currentTab}>
-                        {currentTab === 'dashboard' && (
+                    <>
+                        <TabPanel active={currentTab === 'dashboard'}>
                             <Dashboard
                                 logData={logData}
                                 theme={theme}
@@ -2044,17 +2058,19 @@ const App = () => {
                                 onShowPrintsToggle={handleShowPrintsToggle}
                                 onPointClick={handlePointClick}
                             />
+                        </TabPanel>
+                        {hasConfig && (
+                            <TabPanel active={currentTab === 'config'}>
+                                <ConfigViewer logData={logData} onShowLines={handleShowLines} />
+                            </TabPanel>
                         )}
-                        {currentTab === 'config' && hasConfig && (
-                            <ConfigViewer logData={logData} onShowLines={handleShowLines} />
-                        )}
-                        {currentTab === 'logInfo' && (
+                        <TabPanel active={currentTab === 'logInfo'}>
                             <LogInfo logData={logData} onShowLines={handleShowLines} onSelectView={handleSelectView} />
-                        )}
-                        {currentTab === 'logExplorer' && (
+                        </TabPanel>
+                        <TabPanel active={currentTab === 'logExplorer'}>
                             <LogExplorer logData={logData} request={workerRequest} target={explorerTarget} />
-                        )}
-                    </div>
+                        </TabPanel>
+                    </>
                 )}
             </main>
         </div>
