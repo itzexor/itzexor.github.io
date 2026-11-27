@@ -494,8 +494,8 @@ main {
     cursor: grab;
 }
 
-/* Chart legend: the second row of the controls bar */
-.shading-key {
+/* Chart legend and layout controls in the second row of the controls bar */
+.dashboard-overlay-bar {
     flex: 1 1 100%;
     display: flex;
     flex-wrap: wrap;
@@ -504,6 +504,60 @@ main {
     padding-top: 10px;
     border-top: 1px solid var(--border-color);
     font-size: 0.85em;
+}
+
+.shading-key {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 18px;
+}
+
+.dashboard-layout-actions {
+    display: flex;
+    gap: 6px;
+    margin-inline-start: auto;
+}
+
+.dashboard-layout-actions button {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 10px;
+    border: 1px solid var(--border-color);
+    border-radius: 5px;
+    background-color: var(--surface-color);
+    color: var(--text-color);
+    font: inherit;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.dashboard-layout-actions button:enabled:hover {
+    border-color: var(--primary-color);
+    color: var(--primary-color);
+}
+
+.dashboard-layout-actions button:disabled {
+    background-color: var(--bg-color);
+    opacity: 0.6;
+    cursor: default;
+}
+
+.chart-layout-icon {
+    display: grid;
+    width: 16px;
+    height: 16px;
+    grid-auto-rows: 1fr;
+    gap: 2px;
+}
+
+.chart-layout-icon.two-columns {
+    grid-template-columns: repeat(2, 1fr);
+}
+
+.chart-layout-icon > span {
+    border-radius: 1px;
+    background-color: currentColor;
 }
 
 .key-item {

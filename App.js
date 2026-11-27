@@ -970,6 +970,18 @@ function arrangeRows(charts, savedRows) {
     return rows;
 }
 
+// Saved single-chart rows in the built-in order produce the default layout.
+function hasDefaultRows(rows, chartOrder) {
+    let nextIndex = 0;
+    for (const row of rows) {
+        if (row.length !== 1) return false;
+        const index = chartOrder.indexOf(row[0], nextIndex);
+        if (index < 0) return false;
+        nextIndex = index + 1;
+    }
+    return true;
+}
+
 /**
  * Move chart `id` next to `targetId`: above/below as its own full-width row,
  * or left/right to share the target's row. A partner the target already had
@@ -1025,8 +1037,10 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
   const data = useMemo(() => ({ time: logData.time, line: logData.line }), [logData]);
   const markers = useMemo(() => createEventMarkers(view, theme, { showIdle, showPrints }), [view, theme, showIdle, showPrints]);
   const resolved = useMemo(() => builtinChartSpecs(logData).map(spec => ({ spec, series: resolveSeries(spec, logData) })), [logData]);
+  const defaultChartOrder = useMemo(() => resolved.map(({ spec }) => spec.id), [resolved]);
   const charts = useMemo(() => view.timeRange ? chartsForView(resolved, view) : [], [resolved, view]);
   const rows = useMemo(() => arrangeRows(charts, layout.rows), [charts, layout.rows]);
+  const visibleRows = rows.map(row => row.filter(id => !layout.hidden.includes(id))).filter(row => row.length);
 
   // Start bounded to the data (plus nearby event markers) rather than letting
   // Plotly autorange over every shape and annotation.
@@ -1052,15 +1066,26 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
   }));
   const resetLayout = () => setLayout(EMPTY_LAYOUT);
 
+  const updateLayoutRows = (nextRows) => {
+      const updatedIds = new Set(nextRows.flat());
+      // Keep saved rows for charts outside the update, including charts from other logs.
+      setLayout(prev => {
+          const remainingRows = prev.rows.map(row => row.filter(id => !updatedIds.has(id))).filter(row => row.length);
+          const savedRows = [...nextRows, ...remainingRows];
+          return { ...prev, rows: hasDefaultRows(savedRows, defaultChartOrder) ? EMPTY_LAYOUT.rows : savedRows };
+      });
+  };
+
+  const setChartsPerRow = (count) => {
+      const ids = visibleRows.flat();
+      const nextRows = [];
+      for (let i = 0; i < ids.length; i += count) nextRows.push(ids.slice(i, i + count));
+      if (nextRows.length === visibleRows.length && nextRows.every((row, i) => row.length === visibleRows[i].length)) return;
+      updateLayoutRows(nextRows);
+  };
+
   const moveChart = (id, targetId, zone) => {
-      if (id === targetId) return;
-      const moved = moveInRows(rows, id, targetId, zone);
-      // Keep rows of charts this log doesn't have, so other printers' layouts survive
-      const shown = new Set(charts.map(chart => chart.key));
-      setLayout(prev => ({
-          ...prev,
-          rows: [...moved, ...prev.rows.map(row => row.filter(x => !shown.has(x))).filter(row => row.length)]
-      }));
+      if (id !== targetId) updateLayoutRows(moveInRows(rows, id, targetId, zone));
   };
 
   const handleDragStart = (e, id) => {
@@ -1091,8 +1116,7 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
 
   const chartByKey = new Map(charts.map(chart => [chart.key, chart]));
   const hiddenCharts = charts.filter(chart => layout.hidden.includes(chart.key));
-  const customized = layout.rows.length > 0 || layout.hidden.length > 0;
-  // A chart alone in its row (e.g. its partner is hidden) is full width
+  const customized = layout.hidden.length > 0 || !hasDefaultRows(layout.rows, defaultChartOrder);
   // Above/below lands as a full-width row, so the whole target row gets the edge highlight
   const targetRow = dropTarget && rows.find(row => row.includes(dropTarget.id));
   const dropEdge = (id) => {
@@ -1100,10 +1124,7 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
       if (dropTarget.zone === 'above' || dropTarget.zone === 'below') return targetRow && targetRow.includes(id) ? `drop-${dropTarget.zone}` : '';
       return dropTarget.id === id ? `drop-${dropTarget.zone}` : '';
   };
-  const cards = rows.flatMap(row => {
-      const shown = row.filter(id => !layout.hidden.includes(id));
-      return shown.map(id => ({ chart: chartByKey.get(id), half: shown.length === 2 }));
-  });
+  const cards = visibleRows.flatMap(row => row.map(id => ({ chart: chartByKey.get(id), half: row.length === 2 })));
 
   return (
     <div className="dashboard">
@@ -1115,25 +1136,43 @@ const Dashboard = ({ logData, theme, filename, selectedSession, onSessionChange,
         syncZoom={syncZoom}
         onSyncZoomToggle={onSyncZoomToggle}
       >
-          {view.timeRange && (
-              <ShadingKey markers={markers} theme={theme} showIdle={showIdle} onShowIdleToggle={onShowIdleToggle}
-                  showPrints={showPrints} onShowPrintsToggle={onShowPrintsToggle} />
-          )}
+          <div className="dashboard-overlay-bar">
+              {view.timeRange && (
+                  <ShadingKey markers={markers} theme={theme} showIdle={showIdle} onShowIdleToggle={onShowIdleToggle}
+                      showPrints={showPrints} onShowPrintsToggle={onShowPrintsToggle} />
+              )}
+              <div className="dashboard-layout-actions" role="group" aria-label="Chart layout">
+                  <button type="button" aria-label="Two charts per row" title="Two charts per row"
+                      onClick={() => setChartsPerRow(2)} disabled={cards.length < 2}>
+                      <span className="chart-layout-icon two-columns" aria-hidden="true">
+                          <span /><span /><span /><span />
+                      </span>
+                  </button>
+                  <button type="button" aria-label="One chart per row" title="One chart per row"
+                      onClick={() => setChartsPerRow(1)} disabled={cards.length < 2}>
+                      <span className="chart-layout-icon" aria-hidden="true">
+                          <span /><span /><span /><span />
+                      </span>
+                  </button>
+                  <button type="button" className="reset-layout-button" onClick={resetLayout} disabled={!customized}>
+                      Reset layout
+                  </button>
+              </div>
+          </div>
       </ControlsBar>
       {!logData.meta.hasStats && (
           <div className="notice">
               This log contains no <code>Stats</code> lines. They are only logged while the printer is active, and Kalico can disable them with <code>log_statistics: False</code> or <code>minimal_logging: True</code> in <code>[danger_options]</code>.
           </div>
       )}
-      {(hiddenCharts.length > 0 || customized) && (
+      {hiddenCharts.length > 0 && (
           <div className="layout-bar">
-              {hiddenCharts.length > 0 && <span>Hidden charts:</span>}
+              <span>Hidden charts:</span>
               {hiddenCharts.map(chart => (
                   <button key={chart.key} className="chip" title="Show this chart again" onClick={() => toggleHidden(chart.key)}>
                       {chart.title} ↺
                   </button>
               ))}
-              {customized && <button className="link-button" onClick={resetLayout}>Reset layout</button>}
           </div>
       )}
       <div className="chart-grid">
